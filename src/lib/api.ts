@@ -64,6 +64,14 @@ export interface ApiTopEntity {
   videoId?: string;
 }
 
+/** YTM's own spelling correction for the typed query (batch20). */
+export interface SearchCorrection {
+  /** did-you-mean: YTM suggested it (tap to search it);
+   *  showing-results-for: YTM already corrected the search server-side. */
+  kind: "did-you-mean" | "showing-results-for";
+  correctedQuery: string;
+}
+
 interface SearchResponse {
   query: string;
   tracks: ApiTrack[];
@@ -74,6 +82,9 @@ interface SearchResponse {
   attempts: string[];
   cached?: boolean;
   error?: string;
+  /** continuation token for the songs list — feed to searchMoreApi when the user scrolls */
+  cursor?: string | null;
+  correction?: SearchCorrection | null;
 }
 
 /**
@@ -246,7 +257,9 @@ export function tasteRank(tracks: Track[], rels: number[], opts?: { browse?: boo
     const fam = new Set(topArtists(10).map((a) => foldName(a)).filter(Boolean));
     const langW = tasteLangWeights();
     if (fam.size === 0 && langW.size === 0) return tracks;
-    const bucket = (rel: number) => (rel >= 9000 ? 4 : rel >= 4500 ? 3 : rel >= 1800 ? 2 : rel > 0 ? 1 : 0);
+    // batch20: rel carries TEXT match only (exact 1800 ≫ startsWith 1300 ≫ includes
+    // 1000 ≫ tokens ≤500 ≫ artist 250 ≫ album 80) — buckets recalibrated to the new scale
+    const bucket = (rel: number) => (rel >= 1800 ? 4 : rel >= 1000 ? 3 : rel >= 350 ? 2 : rel > 0 ? 1 : 0);
     const scored = tracks.map((t, i) => {
       const primary = (t.artist || "").split(",")[0].trim().toLowerCase();
       let taste = 0;
@@ -310,24 +323,60 @@ const mapApiTrack = (t: ApiTrack): Track => apiTrackToTrack(t);
 
 /** Song + album + artist + top-card entities for the search screen. The server
  *  response carries them all (YTM page model); the Artists tab additionally
- *  fetches a dedicated artist search when this list came back empty. */
+ *  fetches a dedicated artist search when this list came back empty.
+ *  batch20: also returns the songs-list CURSOR (feed to searchMoreApi when the
+ *  user scrolls) and YTM's spelling CORRECTION ("Showing results for …"). */
 export async function searchFullApi(
   q: string,
   signal?: AbortSignal
-): Promise<{ tracks: Track[]; albums: ApiAlbum[]; artists: ApiArtistEntity[]; top: ApiTopEntity | null }> {
+): Promise<{
+  tracks: Track[];
+  albums: ApiAlbum[];
+  artists: ApiArtistEntity[];
+  top: ApiTopEntity | null;
+  cursor: string | null;
+  correction: SearchCorrection | null;
+}> {
   const pack = (d: SearchResponse) => ({
     tracks: tasteRank(d.tracks.map(mapApiTrack), d.tracks.map((t) => t.rel ?? 0), { browse: isBrowseQuery(q) }),
     albums: d.albums ?? [],
     artists: d.artists ?? [],
     top: d.top ?? null,
+    cursor: d.cursor ?? null,
+    correction: d.correction ?? null,
   });
   if (IS_NATIVE) {
-    const { searchOriginals } = await import("./yt/search");
-    return pack(await searchOriginals(q));
+    // APK: no backend — run the identical one-round-trip YTM search in-process.
+    // AbortSignal flows in too: retyping stops the in-flight device requests.
+    const { searchPage1 } = await import("./yt/search");
+    return pack(await searchPage1(q, { signal, dropUgc: true }));
   }
   const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal });
   if (!res.ok) throw new Error(`search ${res.status}`);
   return pack((await res.json()) as SearchResponse);
+}
+
+/** The next page of the songs list, by cursor — fired when the user scrolls
+ *  near the bottom (one request per page, off the first-paint critical path).
+ *  Page-local taste ranking keeps the language barrier honest in every batch. */
+export async function searchMoreApi(
+  q: string,
+  cursor: string,
+  signal?: AbortSignal
+): Promise<{ tracks: Track[]; cursor: string | null }> {
+  const page = (tracks: ApiTrack[], next: string | null) => ({
+    tracks: tasteRank(tracks.map(mapApiTrack), tracks.map((t) => t.rel ?? 0), { browse: isBrowseQuery(q) }),
+    cursor: next,
+  });
+  if (IS_NATIVE) {
+    const { searchContinue } = await import("./yt/search");
+    const d = await searchContinue(q, cursor, { signal });
+    return page(d.tracks, d.cursor);
+  }
+  const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&cursor=${encodeURIComponent(cursor)}`, { signal });
+  if (!res.ok) throw new Error(`search more ${res.status}`);
+  const d = (await res.json()) as { tracks: ApiTrack[]; cursor?: string | null };
+  return page(d.tracks ?? [], d.cursor ?? null);
 }
 
 /** ARTIST entities for a name (the Artists tab's dedicated fallback search). */

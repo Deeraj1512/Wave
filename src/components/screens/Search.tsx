@@ -4,9 +4,10 @@ import { useMemo, useRef, useState, useEffect } from "react";
 import { Clock, Disc3, Loader2, Mic2, Play, Search, WifiOff, X } from "lucide-react";
 import { TrackRow } from "../TrackRow";
 import { Cover } from "../Cover";
-import { GENRE_TILES } from "@/lib/data";
+import { GENRE_TILES, colorFor } from "@/lib/data";
 import {
   searchFullApi,
+  searchMoreApi,
   albumSearchApi,
   albumBrowseApi,
   artistSearchApi,
@@ -15,8 +16,10 @@ import {
   type ApiAlbum,
   type ApiArtistEntity,
   type ApiTopEntity,
+  type SearchCorrection,
 } from "@/lib/api";
 import { groupAlbums, registerAlbum } from "@/lib/albums";
+import { recentPlays } from "@/lib/history";
 import { useToast } from "@/hooks/use-toast";
 import { usePlayer } from "@/lib/player";
 import type { Track } from "@/lib/types";
@@ -128,6 +131,13 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
   const [searching, setSearching] = useState(false);
   const [failure, setFailure] = useState<{ q: string } | null>(null);
   const [tab, setTab] = useState<"songs" | "albums" | "artists">("songs");
+  // batch20 — cursor paging + YTM's spelling correction + scroll-to-load-more
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [correction, setCorrection] = useState<SearchCorrection | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const busyRef = useRef(false);
+  const moreCtrl = useRef<AbortController | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
   const switchTab = (t: "songs" | "albums" | "artists") => {
     setTab(t);
     if (openAlbum) setOpenAlbum(null); // leaving the album page via the tabs
@@ -142,15 +152,23 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
         setArtistEntities([]);
         setTop(null);
         setSearching(false);
+        setCursor(null);
+        setCorrection(null);
         return;
       }
       setSearching(true);
+      // THE ONE ROUND TRIP (batch20): the server fires its top + songs attempts
+      // in parallel and answers — first paint no longer waits for 5 chained
+      // requests. Retyping aborts ctrl, which now reaches the server (req.signal)
+      // and stops the abandoned work there too.
       searchFullApi(query, ctrl.signal)
-        .then(({ tracks, albums, artists, top: card }) => {
+        .then(({ tracks, albums, artists, top: card, cursor: cur, correction: corr }) => {
           setResults(tracks);
           setAlbumEntities(albums);
           setArtistEntities(artists);
           setTop(card);
+          setCursor(cur);
+          setCorrection(corr);
           setFailure(null);
           setSearching(false);
         })
@@ -160,16 +178,41 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
           setAlbumEntities([]);
           setArtistEntities([]);
           setTop(null);
+          setCursor(null);
+          setCorrection(null);
           setFailure({ q: query });
           setSearching(false);
         });
-    }, 350);
+    }, 250);
+    // retype / leave: kill the in-flight page request too (its results are stale)
     return () => {
       clearTimeout(t);
       ctrl.abort();
+      moreCtrl.current?.abort();
+      setCursor(null);
+      setCorrection(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
+
+  // ── Zero-delay results (batch20): while the network search runs, the songs the
+  //    user already played — history lives on the device — appear instantly. ──
+  const localHits = useMemo(() => {
+    const query = q.trim().toLowerCase();
+    if (!query || results.length > 0 || !searching) return [];
+    const toks = query.split(/\s+/).filter((w) => w.length > 1);
+    const hit = (s: string) => {
+      const ns = s.toLowerCase();
+      return toks.length > 0 ? toks.every((w) => ns.includes(w)) : ns.includes(query);
+    };
+    try {
+      return recentPlays(80)
+        .filter((h) => hit(`${h.title} ${h.artist}`))
+        .slice(0, 6);
+    } catch {
+      return [];
+    }
+  }, [q, results.length, searching]);
 
   // ── Suggestions — YouTube's typing behavior: 2 letters in, the song comes
   //    back as a tappable completion. Never blocks or breaks search. ──
@@ -256,6 +299,48 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
       commitRecent(q);
     }
   };
+
+  // ── Load more (batch20) — the songs list continues through the cursor, one
+  //    request per page, fired when the sentinel scrolls near the viewport.
+  //    The old chain pulled pages 2-4 BEFORE first paint; now they ride on demand.
+  const loadMore = () => {
+    const query = q.trim();
+    if (!cursor || busyRef.current || albumOpen) return;
+    busyRef.current = true;
+    moreCtrl.current?.abort();
+    const ctrl = new AbortController();
+    moreCtrl.current = ctrl;
+    setLoadingMore(true);
+    searchMoreApi(query, cursor, ctrl.signal)
+      .then((d) => {
+        setResults((prev) => {
+          const seen = new Set(prev.map((t) => t.id));
+          return [...prev, ...d.tracks.filter((t) => !seen.has(t.id))];
+        });
+        setCursor(d.cursor);
+        setLoadingMore(false);
+        busyRef.current = false;
+      })
+      .catch((e) => {
+        if (e?.name === "AbortError") return;
+        setCursor(null); // one failed page must not loop — stop paging
+        setLoadingMore(false);
+        busyRef.current = false;
+      });
+  };
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || !cursor || albumOpen) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) loadMore();
+      },
+      { rootMargin: "700px 0px" }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cursor, albumOpen, q]);
 
   // Albums tab with nothing? One dedicated entity search for the typed name —
   // "type the album, find the album" must always work, even when the song
@@ -405,6 +490,33 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
             <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" aria-label="Searching" />
           )}
         </div>
+
+        {/* YTM's spelling correction — the banner YouTube Music itself shows.
+            "Showing results for X" (YTM already corrected) is informational;
+            "Did you mean X?" taps through to run the corrected query. */}
+        {correction && q.trim() && !albumOpen && (
+          <div className="mt-2 px-1 text-[13px]" role="note" aria-label="Search correction">
+            {correction.kind === "showing-results-for" ? (
+              <span className="text-muted-foreground">
+                Showing results for <span className="font-bold text-foreground">“{correction.correctedQuery}”</span>
+              </span>
+            ) : (
+              <span className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                Did you mean
+                <button
+                  onClick={() => {
+                    setQ(correction.correctedQuery);
+                    commitRecent(correction.correctedQuery);
+                  }}
+                  className="font-bold text-[var(--accent)] underline underline-offset-2"
+                >
+                  “{correction.correctedQuery}”
+                </button>
+                ?
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {q.trim() ? (
@@ -412,7 +524,7 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
         <div onClickCapture={() => commitRecent()}>
         {albumOpen ? (
           <AlbumView id={albumOpen} onBack={() => setOpenAlbum(null)} />
-        ) : searching && results.length === 0 && albumCards.length === 0 && artistCards.length === 0 && !top ? (
+        ) : searching && results.length === 0 && localHits.length === 0 && albumCards.length === 0 && artistCards.length === 0 && !top ? (
           <div className="space-y-2 py-6">
             {Array.from({ length: 6 }).map((_, i) => (
               <div key={i} className="flex items-center gap-4 rounded-xl px-3 py-2">
@@ -424,6 +536,31 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
               </div>
             ))}
           </div>
+        ) : searching && results.length === 0 && localHits.length > 0 ? (
+          // Zero-delay lane — the user's own history answers while the network runs
+          <section aria-label="From your history">
+            <h2 className="mb-2 px-1 text-sm font-extrabold uppercase tracking-wider text-muted-foreground">From your history</h2>
+            <div className="space-y-0.5">
+              {localHits.map((h) => (
+                <TrackRow
+                  key={`local-${h.id}`}
+                  track={{
+                    id: h.id,
+                    title: h.title,
+                    artist: h.artist || "Unknown artist",
+                    album: "History",
+                    duration: 0,
+                    lang: (h.lang as Track["lang"]) ?? undefined,
+                    year: 0,
+                    plays: "",
+                    colors: colorFor(h.id),
+                    cover: h.cover,
+                  }}
+                  radio
+                />
+              ))}
+            </div>
+          </section>
         ) : failure && failure.q === q.trim() ? (
           <div className="py-16 text-center">
             <WifiOff className="mx-auto h-10 w-10 text-muted-foreground/50" />
@@ -546,6 +683,13 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
                     <TrackRow key={t.id} track={t} radio />
                   ))}
                 </div>
+                {/* scroll-to-load sentinel — the cursor pages in the rest of the list */}
+                {cursor && <div ref={sentinelRef} className="h-8" aria-hidden />}
+                {loadingMore && (
+                  <div className="flex justify-center py-4">
+                    <span className="h-5 w-5 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" aria-label="Loading more songs" />
+                  </div>
+                )}
               </section>
             )}
           </div>
