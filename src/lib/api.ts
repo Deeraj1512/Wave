@@ -11,9 +11,9 @@
  *    googlevideo URLs it minted itself — same IP, no proxy needed. Capacitor's
  *    CapacitorHttp patches fetch to native HTTP, so CORS never applies.
  */
-import type { Track } from "./types";
+import type { Track, Lang } from "./types";
 import { colorFor } from "./data";
-import { detectTrackLang, inferLiveLang, guessLangFromWords } from "./langs";
+import { detectTrackLang, inferLiveLang, guessLangFromWords, trackLangOf } from "./langs";
 import { recentPlays, topArtists } from "./history";
 import { rankedTasteLangs } from "./profile";
 
@@ -705,4 +705,65 @@ export async function invalidateNativeAudio(id: string, clientName?: string): Pr
   } catch {
     /* cache clearing is best-effort */
   }
+}
+
+// ── Explore — language-aware New releases + Top charts (batch21) ─────────────
+
+export interface ExploreFeed {
+  /** ranked weekly chart per language (YouTube Charts order preserved) */
+  charts: Record<string, Track[]>;
+  /** per language: [this week, last week, two weeks back], newest first */
+  fresh: Record<string, Track[][]>;
+}
+
+/**
+ * The strict language ladder re-check on the CLIENT (the server guard only
+ * knows scripts/markers — the client also holds the movie/album + artist
+ * catalog facts). A chart row is dropped when the ladder CONFIRMS it belongs
+ * to another language; genuinely unknown (romanized, catalog-blind) rows stay
+ * — the playlist itself is the source-language presumption, and a thin list
+ * of real songs beats a fat list of dropped ones.
+ */
+function exploreLangGuard(t: ApiTrack, lang: Lang): boolean {
+  try {
+    const l = trackLangOf({ title: t.title, album: t.album, artist: t.artist });
+    return !l || l === lang;
+  } catch {
+    return true; // the guard must never eat a section wholesale
+  }
+}
+
+/**
+ * The Explore screen's whole feed, one call. WEB: /api/explore (the explore
+ * engines run server-side). NATIVE (APK): the same engines run in-process.
+ * Language purity: chart rows keep YouTube Charts' rank order; fresh rows are
+ * the dated (≤3 weeks) uploads for that language, grouped into week buckets.
+ */
+export async function exploreApi(langs: Lang[], signal?: AbortSignal): Promise<ExploreFeed> {
+  const langsValid = langs.filter((l, i) => langs.indexOf(l) === i).slice(0, 8);
+  const pack = (d: {
+    charts: Record<string, ApiTrack[]>;
+    fresh: Record<string, ApiTrack[][]>;
+  }): ExploreFeed => {
+    const charts: Record<string, Track[]> = {};
+    const fresh: Record<string, Track[][]> = {};
+    for (const lang of langsValid) {
+      charts[lang] = ((d.charts?.[lang] ?? []) as ApiTrack[])
+        .filter((t) => exploreLangGuard(t, lang))
+        .map(mapApiTrack);
+      fresh[lang] = ((d.fresh?.[lang] ?? [[], [], []]) as ApiTrack[][])
+        .slice(0, 3)
+        .map((bucket) => (bucket ?? []).filter((t) => exploreLangGuard(t, lang)).map(mapApiTrack));
+    }
+    return { charts, fresh };
+  };
+  if (IS_NATIVE) {
+    const { exploreData } = await import("./yt/explore");
+    const d = await exploreData(langsValid, { signal });
+    return pack({ charts: d.charts as Record<string, ApiTrack[]>, fresh: d.fresh as Record<string, ApiTrack[][]> });
+  }
+  const res = await fetch(`/api/explore?langs=${encodeURIComponent(langsValid.join(","))}`, { signal });
+  if (!res.ok) throw new Error(`explore ${res.status}`);
+  const d = (await res.json()) as { charts: Record<string, ApiTrack[]>; fresh: Record<string, ApiTrack[][]> };
+  return pack(d);
 }
