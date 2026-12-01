@@ -1,8 +1,16 @@
 "use client";
 
 /**
- * Batch 2 onboarding — login → languages → favorite artists, with REAL artist
- * photos in the pick grid (the artistPhoto face fix powers these circles).
+ * Onboarding — login → languages → favorite artists, with REAL artist photos
+ * in the pick grid (the artistPhoto face fix powers these circles).
+ *
+ * The artist step is alive now (the user's exact asks):
+ *  - typing a name recommends ARTIST NAMES (YTM's own artist-entity search,
+ *    debounced + aborted; tap a suggestion to add it, Enter adds the raw text);
+ *  - selecting any artist expands the grid with SIMILAR artists — mined from
+ *    who really sings alongside them (similarArtistNames co-credits), appended
+ *    under "Similar to your picks", growing as the user picks;
+ *  - the grid is no longer a fixed set: starters + mined similars + own adds.
  *
  * Opens automatically on first run (nothing saved yet) or again via the
  * wave:open-profile event (Library → "Your taste" → retake, prefilled).
@@ -12,7 +20,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronLeft, Music2, Search, Sparkles } from "lucide-react";
-import { artistImage, onboardArtists } from "@/lib/artistCatalog";
+import { artistSearchApi } from "@/lib/api";
+import { artistImage, fold, onboardArtists, similarArtistNames } from "@/lib/artistCatalog";
 import {
   ONBOARDING_LANGS,
   OPEN_PROFILE_EVENT,
@@ -76,6 +85,36 @@ function ArtistCircle({
   );
 }
 
+/** One row of the artist-name suggestion dropdown (YTM artist entities). */
+function SuggestionRow({
+  name,
+  thumb,
+  onPick,
+}: {
+  name: string;
+  thumb?: string;
+  onPick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onMouseDown={(e) => e.preventDefault()} // keep the input focused; tap adds
+      onClick={onPick}
+      className="flex w-full items-center gap-3 px-3 py-2 text-left transition hover:bg-surface-3"
+    >
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border bg-surface-2">
+        {thumb ? (
+          <img src={thumb} alt="" className="h-full w-full object-cover" loading="lazy" />
+        ) : (
+          <Music2 className="h-4 w-4 text-muted-foreground/60" />
+        )}
+      </span>
+      <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{name}</span>
+      <span className="shrink-0 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-bold text-black">Add</span>
+    </button>
+  );
+}
+
 export function Onboarding({ onDone }: { onDone: () => void }) {
   const saved = useMemo(() => getProfile(), []);
   const [step, setStep] = useState<Step>(0);
@@ -89,6 +128,72 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
   const [activeLang, setActiveLang] = useState<Lang | undefined>(saved?.langs?.[0]);
   const [addQ, setAddQ] = useState("");
   const nameRef = useRef<HTMLInputElement>(null);
+
+  // ── Artist-name recommendations (the user's ask: typing a name should give
+  //    artist-name suggestions, like song search). YTM's own artist-entity
+  //    search (the Search-Artists engine), debounced + aborted on retype. ──
+  const [sugs, setSugs] = useState<Array<{ name: string; thumb?: string }>>([]);
+  useEffect(() => {
+    const q = addQ.trim();
+    if (q.length < 2) {
+      setSugs([]);
+      return;
+    }
+    let alive = true;
+    const ctrl = new AbortController();
+    const id = setTimeout(() => {
+      artistSearchApi(q, ctrl.signal)
+        .then((ents) => {
+          if (!alive) return;
+          const seen = new Set<string>([fold(q)]);
+          setSugs(
+            ents
+              .filter((e) => e?.name && !seen.has(fold(e.name)))
+              .slice(0, 8)
+              .map((e) => ({ name: e.name, thumb: e.thumb }))
+          );
+        })
+        .catch(() => {
+          if (alive) setSugs([]);
+        });
+    }, 300);
+    return () => {
+      alive = false;
+      clearTimeout(id);
+      ctrl.abort();
+    };
+  }, [addQ]);
+
+  // ── Similar-artist expansion (the user's ask: selecting one artist should
+  //    add more artists like them, "adding and going"). Who really sings
+  //    alongside the pick, mined from their credited songs; per language tab. ──
+  const [simPool, setSimPool] = useState<Record<string, string[]>>({});
+  const [simBusy, setSimBusy] = useState(false);
+  const expandedRef = useRef<Set<string>>(new Set());
+  const expandSimilar = useCallback(
+    (seed: string, lang: Lang) => {
+      const key = fold(seed);
+      if (!key || expandedRef.current.has(key)) return;
+      expandedRef.current.add(key);
+      setSimBusy(true);
+      similarArtistNames(seed, 8)
+        .then((names) => {
+          setSimPool((prev) => {
+            const have = new Set<string>([
+              ...onboardArtists(lang).map(fold),
+              ...(prev[lang] ?? []).map(fold),
+            ]);
+            const add = names.filter((n) => !have.has(fold(n)) && fold(n) !== key);
+            return { ...prev, [lang]: [...(prev[lang] ?? []), ...add].slice(0, 16) };
+          });
+        })
+        .catch(() => {
+          /* a failed mining pass just leaves the grid as it was */
+        })
+        .finally(() => setSimBusy(false));
+    },
+    []
+  );
 
   // auto-focus the name box once visible
   useEffect(() => {
@@ -107,22 +212,36 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
   const toggleLang = (l: Lang) =>
     setLangs((prev) => (prev.includes(l) ? prev.filter((x) => x !== l) : [...prev, l]));
 
-  const toggleArtist = (artist: string, lang: Lang) =>
+  const toggleArtist = (artist: string, lang: Lang) => {
+    const turningOn = artists[artist] === undefined;
     setArtists((prev) => {
       const m = { ...prev };
       if (m[artist] !== undefined) delete m[artist];
       else m[artist] = lang;
       return m;
     });
+    if (turningOn) expandSimilar(artist, lang); // pick one → similar names join the grid
+  };
 
-  const addCustom = () => {
-    const nm = addQ.trim();
-    if (!nm.length) return;
+  /** Add an artist (typed, or picked from the suggestion list) + expand similar. */
+  const addArtistName = (nm: string) => {
+    const name = nm.trim();
+    if (!name.length) return;
     const lang = activeLang ?? langs[0];
     if (!lang) return;
-    setArtists((prev) => (prev[nm] !== undefined ? prev : { ...prev, [nm]: lang }));
+    setArtists((prev) => (prev[name] !== undefined ? prev : { ...prev, [name]: lang }));
     setAddQ("");
+    setSugs([]);
+    expandSimilar(name, lang);
   };
+
+  const addCustom = () => addArtistName(addQ);
+
+  // the language tab's mined similar artists — unselected ones only, base list excluded
+  const tabLang = activeLang ?? "";
+  const simList = (simPool[tabLang] ?? []).filter(
+    (a) => artists[a] === undefined && !onboardArtists(activeLang ?? "Hindi").includes(a)
+  );
 
   const artistCount = Object.keys(artists).length;
 
@@ -284,27 +403,51 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
               ))}
             </div>
 
-            {/* add-any-artist search */}
-            <div className="mt-3 flex items-center gap-2 rounded-2xl bg-surface-2 px-4 py-2.5">
-              <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <input
-                value={addQ}
-                onChange={(e) => setAddQ(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") addCustom();
-                }}
-                placeholder={`Add any ${activeLang ?? ""} artist by name…`}
-                className="w-full bg-transparent text-sm font-medium outline-none placeholder:text-muted-foreground"
-                aria-label="Add artist by name"
-              />
-              {addQ.trim() && (
-                <button onClick={addCustom} className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-bold text-black">
-                  Add
-                </button>
+            {/* add-any-artist search — typing recommends ARTIST NAMES (YTM's
+                own artist search, debounced + aborted); tap one to add it, or
+                Enter to add the raw text. Adding any artist also expands. */}
+            <div className="relative mt-3">
+              <div className="flex items-center gap-2 rounded-2xl bg-surface-2 px-4 py-2.5">
+                <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <input
+                  value={addQ}
+                  onChange={(e) => setAddQ(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addCustom();
+                    if (e.key === "Escape") {
+                      setAddQ("");
+                      setSugs([]);
+                    }
+                  }}
+                  placeholder={`Add any ${activeLang ?? ""} artist by name…`}
+                  className="w-full bg-transparent text-sm font-medium outline-none placeholder:text-muted-foreground"
+                  aria-label="Add artist by name"
+                />
+                {addQ.trim() && (
+                  <button onClick={addCustom} className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-bold text-black">
+                    Add
+                  </button>
+                )}
+              </div>
+              {addQ.trim().length >= 2 && sugs.length > 0 && (
+                <div
+                  className="absolute inset-x-0 top-full z-10 mt-1 overflow-hidden rounded-2xl border border-border bg-[var(--bg)] shadow-xl shadow-black/40"
+                  role="listbox"
+                  aria-label="Artist name suggestions"
+                >
+                  {sugs
+                    .filter((s) => artists[s.name] === undefined)
+                    .map((s) => (
+                      <SuggestionRow key={fold(s.name)} name={s.name} thumb={s.thumb} onPick={() => addArtistName(s.name)} />
+                    ))}
+                </div>
               )}
             </div>
 
-            {/* candidate grid — real faces, lazily resolved */}
+            {/* candidate grid — real faces, lazily resolved. The fixed starter
+                list, then SIMILAR names mined from the user's picks (the grid
+                grows as they pick — "adding and going"), then the user's own
+                typed additions for this language. */}
             <div className="mt-5 grid grid-cols-4 gap-x-2 gap-y-4 sm:grid-cols-5">
               {onboardArtists(activeLang ?? "Hindi").map((a) => (
                 <ArtistCircle
@@ -314,11 +457,34 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
                   onToggle={() => toggleArtist(a, activeLang ?? langs[0])}
                 />
               ))}
+              {simList.length > 0 && (
+                <div className="col-span-full flex items-center gap-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80">
+                  <Sparkles className="h-3 w-3" /> Similar to your picks
+                </div>
+              )}
+              {simList.map((a) => (
+                <ArtistCircle
+                  key={`sim:${a}`}
+                  name={a}
+                  selected={artists[a] !== undefined}
+                  onToggle={() => toggleArtist(a, activeLang ?? langs[0])}
+                />
+              ))}
+              {simBusy && (
+                <div className="col-span-full pt-1 text-[11px] font-medium text-muted-foreground/70" aria-live="polite">
+                  Finding artists like your picks…
+                </div>
+              )}
               {/* the user's own additions for THIS language */}
               {Object.entries(artists)
-                .filter(([a, lang]) => lang === activeLang && !onboardArtists(activeLang ?? "Hindi").includes(a))
+                .filter(
+                  ([a, lang]) =>
+                    lang === activeLang &&
+                    !onboardArtists(activeLang ?? "Hindi").includes(a) &&
+                    !simList.includes(a)
+                )
                 .map(([a]) => (
-                  <ArtistCircle key={a} name={a} selected onToggle={() => toggleArtist(a, activeLang ?? langs[0])} />
+                  <ArtistCircle key={`own:${a}`} name={a} selected onToggle={() => toggleArtist(a, activeLang ?? langs[0])} />
                 ))}
             </div>
 

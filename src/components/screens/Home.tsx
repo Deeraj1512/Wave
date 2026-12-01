@@ -4,7 +4,9 @@
  * Home feed — two sources only: YOUR data (history, likes) and the live server.
  * Layout: chips → More to explore (paged 4-row lists, swipe left for the next 4)
  * → Quick picks (3×3 Speed dial matrix) → Made for you (onboarding artists) →
- * Radio (artist profiles) → Listen again → Mixed for you → Trending → Liked songs.
+ * Radio (YOUR onboarding-picked artists ONLY — nobody else) → Listen again
+ * (vertical list of rows).
+ * Removed on the user's directive: Mixed for you, Trending, Liked songs.
  * No greeting header — the feed itself is the hello (user's call).
  *  - Quick picks = your replays + your personal-radio pool (seeded from your most
  *    played song, so the mix stays in YOUR musical universe) + a couple of outside
@@ -19,8 +21,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Music2, Play } from "lucide-react";
-import { Shelf } from "../Shelf";
-import { SongCard, QuickPick, SpeedDialTile } from "../Cards";
+import { QuickPick, SpeedDialTile } from "../Cards";
 import { usePlayer } from "@/lib/player";
 import { colorFor, MOOD_CHIPS } from "@/lib/data";
 import { searchApi, radioApi } from "@/lib/api";
@@ -292,10 +293,10 @@ function playsToNum(p: string): number {
 }
 
 /**
- * Radio — the artist-profile shelf. Circular artist photos — your top
- * listening artists first, curated cross-language names for cold start.
- * Tap → opens the ARTIST PAGE (hero, Play/Shuffle, their song list) — the
- * user's exact ask: the list opens first; nothing auto-plays on the tap.
+ * Radio — the artist-profile shelf. The listener's own onboarding picks ONLY
+ * (radioArtists() is picks-only now): their circles, in pick order — no
+ * curated defaults, no history padding (user's exact directive). Tap → opens
+ * the ARTIST PAGE (hero, Play/Shuffle, their song list); nothing auto-plays.
  */
 function RadioShelf({ onArtist }: { onArtist: (name: string) => void }) {
   const [artists, setArtists] = useState<string[] | null>(null);
@@ -423,7 +424,7 @@ function QuickPicksDial({ tracks }: { tracks: Track[] }) {
 }
 
 export function HomeScreen() {
-  const { playTrack, likedTracks: likedTracksRaw } = usePlayer();
+  const { playTrack } = usePlayer();
   const [mood, setMood] = useState("All");
 
   // Hydration safety: anything time-based, random-seeded, or localStorage-derived must
@@ -504,16 +505,6 @@ export function HomeScreen() {
   // The discovery catalog, already locked to the feed languages — every shelf
   // that draws discovery rows reads this slice, never the raw catalog.
   const discStrict = useMemo(() => (discPool ? strictLangFilter(discPool, feedL) : null), [discPool, feedL]);
-
-  // "Radio for you" — the personal radio shelf (hidden while loading / when empty).
-  // The personal radio queue is a YouTube mix — multilingual by nature — so the
-  // strict lock keeps "Mixed for you" inside the SELECTED languages, hard.
-  const because = useMemo(() => {
-    if (!seedInfo || !radioPool || radioPool.length === 0) return null;
-    const locked = strictLangFilter(radioPool, feedL);
-    if (locked.length === 0) return null;
-    return { label: seedInfo.title, tracks: locked.slice(0, 12) };
-  }, [seedInfo, radioPool, feedL]);
 
   // ── Made for you: the onboarding promise, kept. Songs BY the picked favorite
   //    artists, in the picked languages, in pick order — round-robined across
@@ -699,46 +690,7 @@ export function HomeScreen() {
     setFresh(picks);
   }, [mood, tasteLang, feedL, discStrict, radioPool, rnd]);
 
-  // ── Trending — one live chart per SELECTED language, merged in pick order.
-  //    The national "trending songs india" chart is a Hindi wall; a Telugu
-  //    listener's trending shelf must be THEIR charts. Rows fetched under a
-  //    language's own query may presume it for undetectable titles; rows the
-  //    ladder detects as another language are dropped, hard. ──
-  const [trending, setTrending] = useState<Track[] | null>(null);
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        if (feedL.length > 0) {
-          const top = feedL.slice(0, 3);
-          const per = await Promise.allSettled(top.map((l) => searchApi(`${l.toLowerCase()} trending songs`)));
-          const seen = new Set<string>();
-          const merged: Track[] = [];
-          for (let i = 0; i < top.length; i++) {
-            const r = per[i];
-            if (r.status !== "fulfilled") continue;
-            for (const t of strictLangFilter(r.value, feedL, { presumptive: top[i] })) {
-              if (seen.has(t.id)) continue;
-              seen.add(t.id);
-              merged.push(t);
-            }
-          }
-          if (alive) setTrending(merged.slice(0, 10));
-        } else {
-          const ts = await searchApi("trending songs india");
-          if (alive) setTrending(strictLangFilter(ts, feedL).slice(0, 10));
-        }
-      } catch {
-        /* no editorial fallback: hidden until a fetch lands */
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [feedL]);
-
   const leftOff = useMemo(() => recent.map(histToTrack), [recent]);
-  const likedTracks = useMemo(() => (mounted ? likedTracksRaw : []), [mounted, likedTracksRaw]);
 
   return (
     <div className="space-y-10 pb-8">
@@ -850,40 +802,20 @@ export function HomeScreen() {
           before Listen again. */}
       <RadioShelf onArtist={(n) => goToArtist(n)} />
 
-      {/* Listen again — real history */}
+      {/* Listen again — real history, as a LIST of rows (the user's exact ask:
+          list type, not the square-box shelf). Tap a row → that song's radio. */}
       {leftOff.length > 0 && (
-        <Shelf title="Listen again">
-          {leftOff.map((t) => (
-            <SongCard key={t.id} track={t} radio />
-          ))}
-        </Shelf>
-      )}
-
-      {/* Mixed for you — the personal radio, anchored to your top play */}
-      {because && (
-        <Shelf title="Mixed for you">
-          {because.tracks.map((t) => (
-            <SongCard key={t.id} track={t} radio />
-          ))}
-        </Shelf>
-      )}
-
-      {/* Trending — live chart, only when the server delivered it */}
-      {trending && trending.length > 0 && (
-        <Shelf title="Trending">
-          {trending.map((t) => (
-            <SongCard key={t.id} track={t} radio />
-          ))}
-        </Shelf>
-      )}
-
-      {/* Liked songs */}
-      {likedTracks.length > 0 && (
-        <Shelf title="Liked songs">
-          {likedTracks.map((t) => (
-            <SongCard key={t.id} track={t} context={likedTracks} />
-          ))}
-        </Shelf>
+        <section aria-label="Listen again">
+          <div className="mb-4 px-1">
+            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">Listen again</h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">Your recent plays, one tap away</p>
+          </div>
+          <div className="space-y-2">
+            {leftOff.map((t) => (
+              <QuickPick key={t.id} track={t} />
+            ))}
+          </div>
+        </section>
       )}
     </div>
   );
