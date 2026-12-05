@@ -29,6 +29,34 @@ import {
 const VIDEO_ID_RE = /^[\w-]{11}$/;
 const JUNK_RE = /\bremix\b|\bmashup\b|\binstrumental\b|\bkaraoke\b|\bcover\b|\bslowed\b|\breverb\b|\bsped\s?up\b|\b8d\b|\bnightcore\b|\bjukebox\b|\blofi\b/i;
 
+/**
+ * A task the page can STILL run in the background. Chromium freezes setTimeout/
+ * setInterval for hidden pages (and a stopped activity freezes them harder),
+ * which is exactly where Wave lives while music plays: the old setTimeout(0)
+ * deferral between "queue moved to the next song" and "load it" never fired
+ * with the screen off — the current song ended and the NEXT ONE NEVER STARTED
+ * (the user's gym report). MessageChannel macrotasks keep flowing in the
+ * background, so everything on the playback critical path uses this instead
+ * of timers. With a delay, it degrades to setTimeout (best-effort) — delays
+ * are conveniences; the timer-free paths (events, microtasks) do the real work.
+ */
+function backgroundSafeTask(fn: () => void, delayMs?: number): void {
+  if (delayMs && delayMs > 0) {
+    setTimeout(fn, delayMs);
+    return;
+  }
+  try {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      ch.port1.close();
+      fn();
+    };
+    ch.port2.postMessage(0);
+  } catch {
+    setTimeout(fn, 0);
+  }
+}
+
 // ── downloads (batch 8) ────────────────────────────────────────────────────
 // The object URL of the current downloaded-blob source. A saved song plays
 // straight from storage; when the next track arms (blob or network) the old
@@ -400,6 +428,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const uidSeqRef = useRef(0);
   /** live play/pause mirror for media-session handlers (OS lock-screen buttons) */
   const isPlayingRef = useRef(false);
+  /** wall-clock time of the last pause — the long-pause resume heuristic:
+   *  a pause older than ~30s means the stream's sockets are long dead and the
+   *  resume must RE-PREPARE a fresh stream, not replay the stale element */
+  const pausedAtRef = useRef(0);
+  /** wall-clock time of the last loadDirect — the stall rescues consult it so
+   *  a rescue never double-loads while a resolve is already in flight */
+  const lastLoadAtRef = useRef(0);
 
   // queue mirrors for async callbacks (refs updated in effects — react-compiler safe)
   const queueRef = useRef<QTrack[]>([]);
@@ -489,7 +524,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : undefined,
       });
       a.addEventListener("playing", () => notifyPlayState(true, snap()));
-      a.addEventListener("pause", () => notifyPlayState(false, snap()));
+      a.addEventListener("pause", () => {
+        pausedAtRef.current = Date.now();
+        notifyPlayState(false, snap());
+      });
       a.addEventListener("seeked", () => notifyPlayState(isPlayingRef.current, snap()));
       a.addEventListener("ended", () => notifyPlayState(false));
       audioRef.current = a;
@@ -783,6 +821,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             bumpAnchorFocus();
           } else if (s === "paused") {
             // a deliberate pause is healthy playback — stand down the failure watchdog
+            pausedAtRef.current = Date.now();
             setIsPlaying(false);
             notifyPlayState(false, { position: ytEmbed.getTime(), duration: ytEmbed.getDuration() });
             if (embedWatchdogRef.current) {
@@ -834,6 +873,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // restored sessions never auto-skip or muted-embed on total engine failure —
       // the song the user last heard STAYS on screen exactly where they left it
       const restored = opts?.restored ?? false;
+      lastLoadAtRef.current = Date.now(); // rescues consult this — no double-loads
       stopSim();
       setEngineBoth("direct");
       setProgressExact(0);
@@ -1266,9 +1306,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // track-end / Next during a prefill can never strand playback on a dead song.
       if (autoplayRef.current) {
         await extendRadio().catch(() => {});
-        // give the settled append a beat to commit to queueRef, then look for room ahead
-        for (let k = 0; k < 10 && queueRef.current.length <= i + 1; k++) {
-          await new Promise((r) => setTimeout(r, 25));
+        // give the settled append a beat to commit to queueRef, then look for room ahead.
+        // MessageChannel ticks — setTimeout-based sleeps NEVER fire with the screen
+        // off, and this loop is the difference between "next song plays in the
+        // background" and playback stranding at the end of the queue.
+        for (let k = 0; k < 12 && queueRef.current.length <= i + 1; k++) {
+          await new Promise<void>((r) => backgroundSafeTask(r));
         }
         if (queueRef.current.length > i + 1) {
           setQueueIndex(i + 1);
@@ -1408,9 +1451,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
     // skip when the resolved-id swap (mock → real videoId) triggered this render
     if (current.id === loadedIdRef.current) return;
-    // defer out of the effect body (react-compiler: no sync setState in effects)
-    const id = setTimeout(() => loadAndPlay(current), 0);
-    return () => clearTimeout(id);
+    // background-safe deferral (was setTimeout(0), which NEVER fires with the
+    // screen off — the #1 cause of "the song ended and the next never started"
+    // in the background). loadSeqRef guards superseded loads.
+    backgroundSafeTask(() => {
+      if (current.id !== queueRef.current[queueIndexRef.current]?.id) return;
+      loadAndPlay(current);
+    });
   }, [queueIndex, current?.id, loadAndPlay]);
 
   // ── heard memory: every song played or skipped past counts as "heard" ──────
@@ -1457,17 +1504,55 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         stopSim();
       }
     };
+    // ── mid-play death rescues (batch24) ──
+    // A stream that dies mid-play (socket reset, URL revoked, cell-tower hop):
+    // the once-only error listeners armed at load are long consumed, so without
+    // these the element sits silent forever while the UI says "playing".
+    // EVENT-driven — element events still fire while the page is hidden (no
+    // timers involved), so the rescue works in the background too.
+    const rescueAt = (at: number) => {
+      if (Date.now() - lastLoadAtRef.current < 8000) return; // a load is already in flight
+      const cur = currentRef.current;
+      if (!cur) return;
+      try {
+        a.pause();
+      } catch {
+        /* dead element — loadDirect rebuilds anyway */
+      }
+      loadDirect(cur, { startAt: Math.max(0, at) });
+    };
+    const onError = () => {
+      if (engineRef.current !== "direct") return;
+      if (Date.now() - pausedAtRef.current < 2000) return; // a deliberate pause raced the error
+      rescueAt(a.currentTime || 0);
+    };
+    const onStalled = () => {
+      if (engineRef.current !== "direct" || !isPlayingRef.current) return;
+      // "stalled" also fires during normal buffering — only act when the
+      // element is STILL starved a beat later. The delay is a convenience
+      // (best-effort when hidden); the hard 'error' event needs no timer.
+      const at = a.currentTime || 0;
+      backgroundSafeTask(() => {
+        if (engineRef.current !== "direct" || !isPlayingRef.current) return;
+        if (!a.paused && a.readyState >= 3) return; // recovered on its own
+        rescueAt(at);
+      }, 4000);
+    };
     a.addEventListener("timeupdate", onTime);
     a.addEventListener("ended", onEnded);
     a.addEventListener("waiting", onWaiting);
     a.addEventListener("playing", onPlaying);
+    a.addEventListener("error", onError);
+    a.addEventListener("stalled", onStalled);
     return () => {
       a.removeEventListener("timeupdate", onTime);
       a.removeEventListener("ended", onEnded);
       a.removeEventListener("waiting", onWaiting);
       a.removeEventListener("playing", onPlaying);
+      a.removeEventListener("error", onError);
+      a.removeEventListener("stalled", onStalled);
     };
-  }, [stopSim, tickProgress]);
+  }, [stopSim, tickProgress, loadDirect]);
 
   const togglePlay = useCallback(() => {
     // resume may come from the OS card — same gesture contract as playTrack
@@ -1476,7 +1561,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       setIsPlaying((p) => {
         const n = !p;
         if (n) startSim(simProgressRef.current);
-        else clearSimTick();
+        else {
+          clearSimTick();
+          pausedAtRef.current = Date.now();
+        }
         return n;
       });
       return;
@@ -1498,15 +1586,33 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       }
     }
     if (a.paused) {
-      // THE RESUME WATCHDOG (user's gym scenario): pause via lock screen/earbuds,
-      // minutes pass, ▶ pressed — and the element sits silent forever. The armed
-      // listeners are { once } and already consumed at first arm, so a stream
-      // that DIED during the pause (googlevideo revokes, OEM network resets)
-      // fires 'error' into the void and play() either rejects or resolves into
-      // eternal buffering — the old code swallowed all of it. Now: if nothing
-      // audible happens within 6s (or play() rejects outright), re-resolve a
-      // fresh stream and re-arm at the paused second. The first tap resumes.
+      // THE LONG-PAUSE RESUME (the user's gym scenario, batch24): pause via lock
+      // screen / earbuds, minutes pass, ▶ pressed — and the old code replayed the
+      // STALE element: its googlevideo sockets died during the pause (mobile
+      // networks drop idle connections; Doze kills the rest), its once-only error
+      // listeners were long consumed, and Chromium freezes JS timers while the
+      // activity is stopped — so the 6s watchdog below never fired either. The
+      // user tapped ▶ into silence forever. The fix is what ExoPlayer players
+      // do: a pause older than ~30s means RE-PREPARE, not replay — throw the
+      // stale element away and load a FRESH stream at the paused second. The
+      // resolve chain runs on native HTTP (CapacitorHttp), which does not
+      // depend on page timers, so this path works even mid-background.
+      const pauseMs = pausedAtRef.current > 0 ? Date.now() - pausedAtRef.current : 0;
       const anchor = Number.isFinite(a.currentTime) && a.currentTime > 1 ? a.currentTime : 0;
+      const cur = currentRef.current;
+      if (pauseMs > 30_000 && cur && engineRef.current === "direct") {
+        try {
+          a.pause();
+        } catch {
+          /* dead element — loadDirect rebuilds anyway */
+        }
+        loadDirect(cur, { startAt: anchor });
+        return;
+      }
+      // fresh short pause: the buffer is still warm — try the fast path first.
+      // THE RESUME WATCHDOG: if nothing audible happens within 6s (or play()
+      // rejects outright), re-resolve a fresh stream and re-arm at the paused
+      // second. The first tap resumes.
       let started = false;
       const onStarted = () => {
         started = true;
@@ -1827,7 +1933,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // APK notification/lock-screen card: MediaPlaybackService evaluates
     // window.__waveMediaAction(action) for its prev/play-pause/next buttons —
     // same guarded semantics as the MediaSession handlers above.
-    const w = window as unknown as { __waveMediaAction?: (action: string, pos?: number) => void };
+    const w = window as unknown as {
+      __waveMediaAction?: (action: string, pos?: number) => void;
+      __wavePlaybackBusy?: () => boolean;
+    };
     w.__waveMediaAction = (action: string, pos?: number) => {
       try {
         if (action === "play") {
@@ -1865,8 +1974,29 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         /* a dead card button must never crash the player */
       }
     };
+    // The service's PLAY-RESCUE LADDER consults this: "is the JS side actually
+    // doing anything?" — playing, mid-load, or buffering. False = genuinely
+    // idle, so a re-sent play command is safe; true = hands off, a rescue would
+    // only stomp a resolve already in flight. Defaults to true when unsure —
+    // the ladder must never reload the WebView on a guess.
+    w.__wavePlaybackBusy = () => {
+      try {
+        if (isPlayingRef.current || pendingRef.current) return true;
+        if (engineRef.current === "sim") return true;
+        if (engineRef.current === "embed") {
+          const st = ytEmbed.getState();
+          return st !== "paused" && st !== "unstarted";
+        }
+        const a = audioRef.current;
+        if (a && !a.paused) return true;
+        return false;
+      } catch {
+        return true;
+      }
+    };
     return () => {
       delete w.__waveMediaAction;
+      delete w.__wavePlaybackBusy;
       clearMediaSession();
     };
   }, [togglePlay, next, prev, seek, readPosition, readDuration, toggleShuffle, cycleRepeat]);
