@@ -42,8 +42,9 @@ import java.util.concurrent.Executors;
  *  1. KEEP-ALIVE: Capacitor's bridge never pauses the WebView, but once the activity
  *     is backgrounded the process becomes cached and Android freezes/kills it —
  *     killing the WebView's audio. Holding a foreground service with the
- *     mediaPlayback type keeps the process alive; the partial wake lock (held only
- *     while actually playing) keeps CPU/network up with the screen off.
+ *     mediaPlayback type keeps the process alive; the partial wake lock (held while
+ *     the card exists — playing or paused, batch24) keeps CPU/network up so a
+ *     long-paused session resumes the instant the user presses ▶.
  *  2. CONTROLS: a MediaStyle notification bound to a real MediaSession —
  *     shuffle / previous / play-pause / next / loop buttons, song + artist +
  *     album + cover art,
@@ -113,6 +114,12 @@ public class MediaPlaybackService extends Service {
      *  resume audible) apart from a fresh open after a kill (service dead →
      *  restore PAUSED; the song waits for the user's ▶, never auto-plays). */
     static volatile boolean playingNow = false;
+
+    /** Pending rungs of the play-rescue ladder (see dispatch/schedulePlayRescue).
+     *  One ladder at a time; cancelled the moment anything proves the WebView is
+     *  alive and its player is acting (an UPDATE push) or audible. */
+    private Runnable playLadder1;
+    private Runnable playLadder2;
 
     /** True from the moment the user swipes the card away (shade / lock screen)
      *  until playback is genuinely audible again. Static ON PURPOSE: the
@@ -344,6 +351,10 @@ public class MediaPlaybackService extends Service {
         } else if (ACTION_LOOP.equals(action)) {
             dispatch("repeat");
         } else if (ACTION_UPDATE.equals(action)) {
+            // ANY update push from the WebView proves the page is alive and its
+            // player is acting (even a paused echo) — the rescue ladder must not
+            // reload a responsive WebView just because the user paused in-app.
+            cancelPlayRescue();
             String t = intent.getStringExtra(EXTRA_TITLE);
             if (t != null && !t.trim().isEmpty()) title = t.trim();
             String a = intent.getStringExtra(EXTRA_ARTIST);
@@ -381,6 +392,9 @@ public class MediaPlaybackService extends Service {
 
         playingNow = playing;
 
+        // audible again (or the WebView reported so) — stand down the ladder
+        if (playing) cancelPlayRescue();
+
         Notification n = buildNotification();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
@@ -389,21 +403,26 @@ public class MediaPlaybackService extends Service {
         }
         applySessionState();
 
-        // wake lock only while audible — a paused card must not pin the CPU
-        if (playing) {
-            if (wakeLock == null) {
-                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                if (pm != null) {
-                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Wave:playback");
-                    wakeLock.setReferenceCounted(false);
-                }
+        // WAKE LOCK WHILE THE CARD EXISTS — playing OR paused (batch24). The old
+        // policy released the lock on pause, and that release was the enabler of
+        // the long-pause resume failure: with the CPU allowed to sleep, the
+        // WebView's stream sockets died during the pause and Chromium froze the
+        // page's JS timers — resuming minutes later hit a dead stream that could
+        // never recover (the gym scenario: ▶ on earbuds after 2-5 minutes =
+        // silence until the app was reopened). A held partial wake lock keeps
+        // the WebView's network stack warm so the JS re-prepare — and even a
+        // plain buffered resume — completes instantly. Caps bound the drain:
+        // 4h while audible, 1h while paused (a workout pause, not an overnight
+        // one; each paused update re-arms its own hour).
+        if (wakeLock == null) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Wave:playback");
+                wakeLock.setReferenceCounted(false);
             }
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                // 4h hard cap: a stuck service can never pin the CPU forever
-                wakeLock.acquire(4 * 60 * 60 * 1000L);
-            }
-        } else if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
+        }
+        if (wakeLock != null && !wakeLock.isHeld()) {
+            wakeLock.acquire((playing ? 4 : 1) * 60L * 60L * 1000L);
         }
         return START_NOT_STICKY;
     }
@@ -532,16 +551,107 @@ public class MediaPlaybackService extends Service {
             return;
         }
         try {
-            String posArg = Double.isNaN(posSec) ? "" : "," + posSec;
-            String js = "(function(){try{if(typeof window.__waveMediaAction==='function'){window.__waveMediaAction('"
-                    + action + "'" + posArg + ");return true}return false}catch(e){return false}})()";
-            wv.evaluateJavascript(js, null);
+            injectAction(wv, action, posSec);
         } catch (Exception ignored) {
             // activity torn down (app swiped away) — nothing to control
             if ("play".equals(action) || "next".equals(action) || "prev".equals(action)) {
                 pendingAutoPlay = true;
                 wakeActivity();
             }
+            return;
+        }
+        // THE PLAY-RESCUE LADDER (batch24 — the long-pause resume): a ▶ pressed
+        // on the lock screen / earbuds after minutes of pause used to fail
+        // SILENTLY and FOREVER. The JS side now re-prepares a fresh stream on
+        // long-pause resume, but if that rescue itself dies (frozen renderer,
+        // dead element) the user is stuck tapping ▶ into nothing. So the
+        // service verifies its work: ~7s after a play command, if nothing is
+        // audible AND the WebView's player reports genuinely idle, the play is
+        // re-sent; ~9s later still nothing → the WebView is beyond rescue —
+        // reload it. pendingAutoPlay makes the restored page come back AUDIBLE
+        // at the saved second. Any UPDATE push from the WebView (it is acting)
+        // or a playing state cancels the ladder — a responsive WebView is
+        // never reloaded over a guess.
+        if ("play".equals(action) && !playingNow) {
+            schedulePlayRescue();
+        }
+    }
+
+    /** The raw JS injection, shared by dispatch and the ladder's re-send. */
+    private void injectAction(WebView wv, String action, double posSec) {
+        String posArg = Double.isNaN(posSec) ? "" : "," + posSec;
+        String js = "(function(){try{if(typeof window.__waveMediaAction==='function'){window.__waveMediaAction('"
+                + action + "'" + posArg + ");return true}return false}catch(e){return false}})()";
+        wv.evaluateJavascript(js, null);
+    }
+
+    /** Ladder rung 1 (+7s): re-send play if the WebView is genuinely idle. */
+    private void schedulePlayRescue() {
+        cancelPlayRescue();
+        Runnable r1 = () -> {
+            playLadder1 = null;
+            if (!running || playingNow) return;
+            WebView wv = webViewRef.get();
+            if (wv == null) {
+                pendingAutoPlay = true;
+                wakeActivity();
+                return;
+            }
+            try {
+                String probe = "(function(){try{return typeof window.__wavePlaybackBusy==='function'?!!window.__wavePlaybackBusy():true}catch(e){return true}})()";
+                wv.evaluateJavascript(probe, value -> {
+                    // busy/unknown → the JS player is acting; hands off (rung 2 still watches)
+                    boolean idle = value != null && value.contains("false");
+                    if (idle) {
+                        try {
+                            injectAction(wv, "play", Double.NaN);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    schedulePlayRescueRung2();
+                });
+            } catch (Exception e) {
+                pendingAutoPlay = true;
+                wakeActivity();
+            }
+        };
+        playLadder1 = r1;
+        main.postDelayed(r1, 7000);
+    }
+
+    /** Ladder rung 2 (+~9s more): nothing audible at all → reload the WebView. */
+    private void schedulePlayRescueRung2() {
+        if (playLadder2 != null) main.removeCallbacks(playLadder2);
+        Runnable r2 = () -> {
+            playLadder2 = null;
+            if (!running || playingNow) return;
+            WebView wv = webViewRef.get();
+            pendingAutoPlay = true;
+            if (wv != null) {
+                // beyond rescue — reload the page; the session restore replays
+                // the queue at the saved second and consumes pendingAutoPlay
+                // so THIS restore comes back audible
+                try {
+                    wv.post(wv::reload);
+                    return;
+                } catch (Exception ignored) {
+                }
+            }
+            wakeActivity();
+        };
+        playLadder2 = r2;
+        main.postDelayed(r2, 9000);
+    }
+
+    /** Cancel any pending ladder rungs (WebView responded / now audible / teardown). */
+    private void cancelPlayRescue() {
+        if (playLadder1 != null) {
+            main.removeCallbacks(playLadder1);
+            playLadder1 = null;
+        }
+        if (playLadder2 != null) {
+            main.removeCallbacks(playLadder2);
+            playLadder2 = null;
         }
     }
 
@@ -634,6 +744,7 @@ public class MediaPlaybackService extends Service {
     public void onDestroy() {
         running = false;
         playingNow = false;
+        cancelPlayRescue();
         if (noisyRegistered) {
             try {
                 unregisterReceiver(noisyReceiver);
