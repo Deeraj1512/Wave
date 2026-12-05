@@ -30,4 +30,5 @@ export type Screen =
   | { name: "playlist"; id: string }
   | { name: "album"; id: string } // "Go to album" — the album page, openable from anywhere
   | { name: "artist"; id: string } // artist page — the artist's song list (Radio shelf taps here)
-  | { name: "downloads" }; // Downloads — songs saved on-device, playable offline
+  | { name: "downloads" } // Downloads — songs saved on-device, playable offline
+  | { name: "settings" }; // Settings — stream quality · loudness · EQ (top-bar gear)
