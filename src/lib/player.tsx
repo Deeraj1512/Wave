@@ -9,6 +9,7 @@ import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
 import { setPreferredCodec, getPreferredQuality } from "./yt/resolve";
+import { registerAudioElement, setStreamInfo, fadeIn } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
 import { getDownloadedAudio } from "./downloads";
@@ -492,6 +493,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       a.addEventListener("seeked", () => notifyPlayState(isPlayingRef.current, snap()));
       a.addEventListener("ended", () => notifyPlayState(false));
       audioRef.current = a;
+      // Levels 2+3: wire the Web-Audio enhancer (loudness normalization, EQ,
+      // fade-in) to THIS element once, at creation.
+      registerAudioElement(a);
     }
     return audioRef.current;
   }, []);
@@ -911,6 +915,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         if (directTimerRef.current) clearTimeout(directTimerRef.current);
         directTimerRef.current = setTimeout(flipToEmbed, 4000);
         a.src = src;
+        fadeIn(220); // no click/pop on the first audible sample (Web-Audio fade)
         a.play().catch((err: unknown) => {
           if (pauseOnDenied && (err as DOMException | undefined)?.name === "NotAllowedError") {
             // autoplay policy denied the fresh page — don't PARK the song: the
@@ -1007,12 +1012,41 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             // quality rides along: the sound-quality chip's high/saver choice.
             settled = true;
             armDirect(audioUrlFor(track.id, track.title, track.artist, track.duration, AUDIO_CODEC, getPreferredQuality()), onErrDirect);
+            // Stream truth + loudness arrive via the /api/stream diagnostic (same
+            // resolve cache — a cache-hit JSON, no extra chain run).
+            void (async () => {
+              try {
+                const res = await fetch(`/api/stream/${track.id}?codec=${AUDIO_CODEC}&quality=${getPreferredQuality()}`);
+                if (!res.ok) return;
+                const j = (await res.json()) as { resolved?: { client?: string; itag?: number; bitrate?: number; mimeType?: string; loudnessDb?: number } };
+                if (j?.resolved) {
+                  setStreamInfo({
+                    client: j.resolved.client ?? "-",
+                    itag: j.resolved.itag,
+                    kbps: j.resolved.bitrate ? Math.round(j.resolved.bitrate / 1000) : undefined,
+                    codec: (j.resolved.mimeType ?? "").includes("webm") ? "opus" : "aac",
+                    loudnessDb: j.resolved.loudnessDb,
+                  });
+                }
+              } catch {
+                /* readout is cosmetic — never disturb playback */
+              }
+            })();
             return;
           }
           const stream = await resolveNativeAudio(track.id, track.title, track.artist, track.duration);
           if (!isLive()) return; // superseded, or the deadline already flipped to embed
           settled = true;
           if (!stream) return flipToEmbed();
+          // Level-2/3 truth: what the device is actually listening to (client,
+          // codec lane, kbps) + the track's measured loudness → normalization.
+          setStreamInfo({
+            client: stream.client,
+            itag: stream.itag,
+            kbps: stream.bitrate ? Math.round(stream.bitrate / 1000) : undefined,
+            codec: (stream.mimeType ?? "").includes("webm") ? "opus" : "aac",
+            loudnessDb: stream.loudnessDb,
+          });
           armDirect(stream.url, onErrDirect);
         } catch {
           // resolve must never take the app down — embed engine (or hold) takes over
@@ -1463,8 +1497,42 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         return;
       }
     }
-    if (a.paused) a.play().catch(() => {});
-    else a.pause();
+    if (a.paused) {
+      // THE RESUME WATCHDOG (user's gym scenario): pause via lock screen/earbuds,
+      // minutes pass, ▶ pressed — and the element sits silent forever. The armed
+      // listeners are { once } and already consumed at first arm, so a stream
+      // that DIED during the pause (googlevideo revokes, OEM network resets)
+      // fires 'error' into the void and play() either rejects or resolves into
+      // eternal buffering — the old code swallowed all of it. Now: if nothing
+      // audible happens within 6s (or play() rejects outright), re-resolve a
+      // fresh stream and re-arm at the paused second. The first tap resumes.
+      const anchor = Number.isFinite(a.currentTime) && a.currentTime > 1 ? a.currentTime : 0;
+      let started = false;
+      const onStarted = () => {
+        started = true;
+      };
+      a.addEventListener("playing", onStarted, { once: true });
+      const rescue = () => {
+        a.removeEventListener("playing", onStarted);
+        if (started || engineRef.current !== "direct") return;
+        const cur = currentRef.current;
+        if (!cur) return;
+        try {
+          a.pause();
+        } catch {
+          /* dead element — loadDirect rebuilds anyway */
+        }
+        loadDirect(cur, { startAt: anchor });
+      };
+      const wd = setTimeout(rescue, 6000);
+      fadeIn(220);
+      void Promise.resolve(a.play()).catch(() => {
+        clearTimeout(wd);
+        rescue(); // rejected (policy/network) — recover at the same second
+      });
+    } else {
+      a.pause();
+    }
   }, [getAudio, startSim, clearSimTick, loadDirect]);
 
   // reflect audio play/pause into isPlaying (direct engine)
@@ -1674,11 +1742,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // the song waits for the user's ▶ and never starts on its own. No plugin
     // (plain browser) → keep the old best-effort autoplay attempt: its denial
     // path already pauses when the browser refuses.
-    const mayAutoPlay: Promise<boolean> = s.playing
-      ? getNativePlaybackState().then(
-          (st) => (st ? st.running && st.playing : true)
-        )
-      : Promise.resolve(false);
+    // ALWAYS asked now (not only when the save said playing): the service also
+    // reports pendingAutoPlay — a play/next command that arrived while the
+    // WebView was dead (earbuds ▶ after the activity was torn down). That
+    // command IS the user's play intent, so the restore comes back audible.
+    const mayAutoPlay: Promise<boolean> = getNativePlaybackState()
+      .then((st) => (st ? st.running && st.playing : s.playing === true))
+      .catch(() => s.playing === true);
     mayAutoPlay
       .then((auto) => {
         if (cancelled) return;

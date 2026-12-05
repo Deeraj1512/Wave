@@ -10,6 +10,20 @@ import { usePlayer, useProgress, ytLinkFor, radioModeLabel, type QTrack, type Ra
 import { IS_NATIVE } from "@/lib/api";
 import { getPreferredQuality, setPreferredQuality, subscribeQuality, type PreferredQuality } from "@/lib/yt/resolve";
 import { registerBackHandler } from "@/lib/backStack";
+import {
+  EQ_FREQUENCY_LABELS,
+  EQ_PRESET_NAMES,
+  enhancerVersion,
+  getEqState,
+  getNormalizeState,
+  getStreamInfo,
+  isEnhancerLive,
+  setEqBand,
+  setEqPreset,
+  setNormalize,
+  subscribeEnhancer,
+  type EqPreset,
+} from "@/lib/audioEnhancer";
 import { useCover } from "@/lib/covers";
 import { fmtTime } from "@/lib/data";
 import { recentPlays, subscribeHistory, type RecentPlay } from "@/lib/history";
@@ -185,33 +199,168 @@ function SeekArea({
 // now-playing view, queue button lights when songs are manually queued.
 // ─────────────────────────────────────────────────────────────────────────────
 /**
- * Sound-quality chip (the fidelity control — NOT a volume boost). Toggles
- * between HQ (the highest-bitrate stream this device can decode: 256 kbps AAC
- * when YouTube serves it, else opus ~160 kbps, else 128 kbps m4a) and Data
- * saver (~48-50 kbps for expensive mobile data). Applies to the next track
- * that resolves; the current song keeps playing untouched. Persisted.
+ * Sound chip (the fidelity control — NOT a volume boost). Shows the active
+ * lane (HQ / Data saver) and opens the Sound panel: the live stream readout
+ * ("What am I actually listening to"), the loudness-normalization switch
+ * (Level 2) and the 10-band EQ with presets (Level 3). The quality toggle
+ * itself lives inside the panel now — one home for everything audio.
  */
 function QualityChip({ className }: { className?: string }) {
   const quality = useSyncExternalStore(subscribeQuality, getPreferredQuality, () => "high" as PreferredQuality);
   const high = quality === "high";
+  const [open, setOpen] = useState(false);
   return (
-    <button
-      onClick={() => setPreferredQuality(high ? "saver" : "high")}
-      aria-label={`Sound quality: ${high ? "high" : "data saver"}`}
-      title={
-        high
-          ? "Sound quality: HIGH — the best stream this device can decode (256k AAC when served, else opus ~160k). Tap for data saver."
-          : "Sound quality: DATA SAVER — smallest usable stream (~48-50k) to go easy on mobile data. Tap for high quality."
-      }
-      className={cn(
-        "flex h-9 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-bold transition",
-        high ? "bg-white/15 text-white" : "text-white/55 hover:bg-white/10 hover:text-white",
-        className
-      )}
+    <>
+      <button
+        onClick={() => setOpen(true)}
+        aria-label="Sound settings"
+        title={
+          high
+            ? "Sound: HIGH — the best stream this device can decode (opus ~160k today). Tap for the sound panel."
+            : "Sound: DATA SAVER — smallest usable stream (~48-50k). Tap for the sound panel."
+        }
+        className={cn(
+          "flex h-9 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-bold transition",
+          high ? "bg-white/15 text-white" : "text-white/55 hover:bg-white/10 hover:text-white",
+          className
+        )}
+      >
+        <AudioLines className="h-4 w-4" />
+        <span className="tabular-nums">{high ? "HQ" : "Saver"}</span>
+      </button>
+      {open && <AudioPanel onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+/**
+ * The Sound panel — Level 2 + Level 3 of the audio rework, one place:
+ *  - WHAT YOU'RE HEARING: the live stream's client, codec and kbps (truth from
+ *    the resolver, not marketing), and whether the Web-Audio pipeline is live.
+ *  - LOUDNESS NORMALIZATION (Level 2): every song sits at one perceived volume
+ *    using YouTube's own measured loudness for the track — attenuation only,
+ *    exactly how YouTube and Spotify do it (never amplifying noise floors).
+ *  - EQUALIZER (Level 3): 10 bands, 31 Hz … 16 kHz, presets + custom sliders.
+ */
+function AudioPanel({ onClose }: { onClose: () => void }) {
+  useSyncExternalStore(subscribeEnhancer, enhancerVersion, () => 0);
+  const quality = useSyncExternalStore(subscribeQuality, getPreferredQuality, () => "high" as PreferredQuality);
+  const high = quality === "high";
+  const eq = getEqState();
+  const norm = getNormalizeState();
+  const info = getStreamInfo();
+  const live = isEnhancerLive();
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-end justify-center bg-black/60 p-4 backdrop-blur-sm sm:items-center"
+      onClick={onClose}
+      role="dialog"
+      aria-label="Sound settings"
     >
-      <AudioLines className="h-4 w-4" />
-      <span className="tabular-nums">{high ? "HQ" : "Saver"}</span>
-    </button>
+      <div
+        className="max-h-[86vh] w-full max-w-md overflow-y-auto rounded-2xl border border-white/10 bg-[#12121c] p-5 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-4 flex items-center justify-between">
+          <div>
+            <h3 className="text-base font-semibold text-white">Sound</h3>
+            <p className="mt-0.5 text-xs text-white/55">Quality, loudness and EQ — all on-device</p>
+          </div>
+          <button onClick={onClose} aria-label="Close" className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white transition hover:bg-white/20">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* what you're hearing — the honest readout */}
+        <div className="rounded-xl bg-white/10 p-3">
+          <p className="text-[11px] font-bold uppercase tracking-wide text-white/45">What you're hearing</p>
+          {info ? (
+            <p className="mt-1.5 text-sm font-medium text-white/90">
+              {info.codec.toUpperCase()} · {info.kbps ? `${info.kbps} kbps` : "streaming"}
+              <span className="text-white/55"> · via {info.client}</span>
+            </p>
+          ) : (
+            <p className="mt-1.5 text-sm text-white/60">Play a song to see the live stream details.</p>
+          )}
+          <p className="mt-1 text-[11px] text-white/45">
+            {live ? "Enhancer active (EQ + loudness wired in)" : "Enhancer idle — starts with the next play"}
+            {" · "}
+            {norm.loudnessDb != null ? `Track loudness ${norm.loudnessDb > 0 ? "+" : ""}${norm.loudnessDb.toFixed(1)} dB vs target` : "Track loudness: unknown yet"}
+          </p>
+        </div>
+
+        {/* quality toggle */}
+        <button
+          onClick={() => setPreferredQuality(high ? "saver" : "high")}
+          className="mt-3 flex w-full items-center justify-between rounded-xl bg-white/10 p-3 text-left transition hover:bg-white/10"
+        >
+          <span>
+            <span className="block text-sm font-medium text-white/90">Stream quality</span>
+            <span className="block text-[11px] text-white/50">{high ? "High — the best stream this device can decode" : "Data saver — smallest usable stream"}</span>
+          </span>
+          <span className={cn("rounded-full px-3 py-1 text-[11px] font-bold tabular-nums", high ? "bg-white/15 text-white" : "text-white/55 bg-white/10")}>
+            {high ? "HIGH" : "SAVER"}
+          </span>
+        </button>
+
+        {/* loudness normalization (Level 2) */}
+        <button
+          onClick={() => setNormalize(!norm.on)}
+          className="mt-3 flex w-full items-center justify-between rounded-xl bg-white/10 p-3 text-left transition hover:bg-white/10"
+          role="switch"
+          aria-checked={norm.on}
+        >
+          <span>
+            <span className="block text-sm font-medium text-white/90">Normalize loudness</span>
+            <span className="block text-[11px] text-white/50">Every song at one consistent volume — no more jumps</span>
+          </span>
+          <span className={cn("relative h-6 w-11 rounded-full transition", norm.on ? "bg-emerald-500" : "bg-white/15")}>
+            <span className={cn("absolute top-0.5 h-5 w-5 rounded-full bg-white transition-all", norm.on ? "left-[22px]" : "left-0.5")} />
+          </span>
+        </button>
+
+        {/* EQ (Level 3) */}
+        <div className="mt-4">
+          <div className="mb-2 flex items-center justify-between">
+            <p className="text-sm font-medium text-white/90">Equalizer</p>
+            <span className="text-[11px] text-white/45">±12 dB · 10 bands</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {EQ_PRESET_NAMES.map((name) => (
+              <button
+                key={name}
+                onClick={() => setEqPreset(name as EqPreset)}
+                className={cn(
+                  "rounded-full px-3 py-1 text-xs font-medium transition",
+                  eq.preset === name ? "bg-white/90 text-black" : "bg-white/10 text-white/70 hover:bg-white/15 hover:text-white"
+                )}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+          <div className="mt-3 grid grid-cols-10 items-end gap-1">
+            {EQ_FREQUENCY_LABELS.map((label, i) => (
+              <div key={label} className="flex flex-col items-center gap-1">
+                <input
+                  type="range"
+                  min={-12}
+                  max={12}
+                  step={0.5}
+                  value={eq.gains[i] ?? 0}
+                  onChange={(e) => setEqBand(i, Number(e.target.value))}
+                  aria-label={`EQ band ${label} Hz`}
+                  className="h-24 w-6 accent-[#ff7d47] [writing-mode:vertical-lr] [direction:rtl]"
+                  style={{ writingMode: "vertical-lr", direction: "rtl" } as React.CSSProperties}
+                />
+                <span className="text-[10px] font-medium tabular-nums text-white/50">{label}</span>
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] text-white/45">Vertical sliders: drag up to boost a band, down to cut it. Applied live to everything playing.</p>
+        </div>
+      </div>
+    </div>
   );
 }
 

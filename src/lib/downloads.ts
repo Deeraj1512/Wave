@@ -235,6 +235,112 @@ function setProgress(id: string, received: number, total: number) {
   }
 }
 
+// ── NATIVE download transport (the stuck-at-0% fix) ──────────────────────────
+// The APK has no bundled server: the googlevideo URL is minted on-device and
+// fetched through CapacitorHttp's fetch patch. That bridge does NOT stream —
+// a whole-song GET (~15-45 MB) is buffered internally with no usable ReadableStream,
+// and huge transfers routinely hang or die silently: the menu sat at 0% forever
+// (progress only updates from streamed chunks) until the app was killed.
+// The fix is the transport YouTube itself serves: RANGE CHUNKS. 1.5 MB per
+// request, each a plain small GET the bridge handles reliably, each resolving
+// to a real ArrayBuffer → true byte-counted progress per chunk, per-chunk
+// timeouts + 2 retries (a flaky chunk never kills the whole download), and a
+// bounded total (Content-Range from the probe caps the loop).
+const NATIVE_CHUNK_BYTES = 1_500_000;
+const NATIVE_CHUNK_TIMEOUT_MS = 20_000;
+const NATIVE_CHUNK_RETRIES = 2;
+
+function headerOf(res: Response, name: string): string | null {
+  const v = res.headers.get(name);
+  if (v) return v;
+  // CapacitorHttp normalizes header casing inconsistently — sweep defensively
+  const anyRes = res as unknown as { headers?: { forEach?: (cb: (val: string, key: string) => void) => void } };
+  let found: string | null = null;
+  try {
+    anyRes.headers?.forEach?.((val, key) => {
+      if (!found && key.toLowerCase() === name.toLowerCase()) found = val;
+    });
+  } catch {
+    /* synthetic header bag unavailable — normal path already covered it */
+  }
+  return found;
+}
+
+/** One ranged GET with a hard timeout; returns the raw response. */
+async function nativeRangeGet(url: string, start: number, end: number): Promise<Response> {
+  const res = await fetch(url, {
+    headers: { Range: `bytes=${start}-${end}` },
+    signal: AbortSignal.timeout(NATIVE_CHUNK_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`range ${res.status}`);
+  return res;
+}
+
+/** One ranged GET with retries; returns { buf, status }. */
+async function nativeRangeChunk(url: string, start: number, end: number): Promise<{ buf: ArrayBuffer; status: number }> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= NATIVE_CHUNK_RETRIES; attempt++) {
+    try {
+      const res = await nativeRangeGet(url, start, end);
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) throw new Error("empty chunk");
+      return { buf, status: res.status };
+    } catch (e) {
+      lastErr = e;
+      if (attempt < NATIVE_CHUNK_RETRIES) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("chunk failed");
+}
+
+/**
+ * Download a song as sequential Range chunks. Resolves the assembled blob or
+ * throws — the caller maps failure to a clean boolean (never a hang).
+ */
+async function nativeChunkedDownload(
+  url: string,
+  id: string
+): Promise<{ blob: Blob; mime: string }> {
+  // Probe: the first byte's Content-Range carries the total size
+  // ("bytes 0-0/15234567") — unknown totals can't bound the loop.
+  const probe = await nativeRangeGet(url, 0, 0);
+  const cr = headerOf(probe, "content-range") ?? "";
+  const total = Number(cr.split("/")[1]);
+  if (!Number.isFinite(total) || total <= 0) {
+    // No Content-Range truth → one-shot fallback, still timeout-bounded
+    // (the old path without the hang: a fresh resolve URL + 30s cap).
+    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) throw new Error(`download ${res.status}`);
+    const mime = (headerOf(res, "content-type") || "audio/webm").split(";")[0].trim();
+    const buf = await res.arrayBuffer();
+    return { blob: new Blob([buf], { type: mime }), mime };
+  }
+
+  const mime = (headerOf(probe, "content-type") || "audio/webm").split(";")[0].trim();
+  const chunks: BlobPart[] = [];
+  let received = 0;
+  for (let start = 0; start < total; start += NATIVE_CHUNK_BYTES) {
+    const end = Math.min(start + NATIVE_CHUNK_BYTES - 1, total - 1);
+    const { buf, status } = await nativeRangeChunk(url, start, end);
+    if (status === 200) {
+      // the server ignored Range and handed the WHOLE file — accept it wholesale
+      chunks.length = 0;
+      chunks.push(buf);
+      received = buf.byteLength;
+      setProgress(id, received, received);
+      break;
+    }
+    chunks.push(buf);
+    received += buf.byteLength;
+    setProgress(id, received, total);
+    if (received > total) break; // server over-delivered — we have everything
+  }
+  if (chunks.length === 0 || received === 0) throw new Error("no bytes");
+  return { blob: new Blob(chunks, { type: mime }), mime };
+}
+
 /**
  * Download one song's audio and store it. Resolves true when the song is
  * saved (also when it ALREADY was). Never throws — callers toast the boolean.
@@ -272,30 +378,38 @@ async function doDownload(track: Track): Promise<boolean> {
   bump();
 
   try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`download ${res.status}`);
-    const mime = (res.headers.get("content-type") || "audio/webm").split(";")[0].trim();
-    const total = Number(res.headers.get("content-length")) || 0;
-
     let blob: Blob;
-    if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          received += value.byteLength;
-          setProgress(track.id, received, total);
-        }
-      }
-      blob = new Blob(chunks as unknown as BlobPart[], { type: mime });
+    let mime: string;
+    if (IS_NATIVE) {
+      // APK: chunked Range transport — real progress, bounded time, retries.
+      const r = await nativeChunkedDownload(url, track.id);
+      blob = r.blob;
+      mime = r.mime;
     } else {
-      // patched transports without a stream — one-shot, spinner only
-      const buf = await res.arrayBuffer();
-      blob = new Blob([buf], { type: mime });
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`download ${res.status}`);
+      mime = (res.headers.get("content-type") || "audio/webm").split(";")[0].trim();
+      const total = Number(res.headers.get("content-length")) || 0;
+
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            setProgress(track.id, received, total);
+          }
+        }
+        blob = new Blob(chunks as unknown as BlobPart[], { type: mime });
+      } else {
+        // patched transports without a stream — one-shot, spinner only
+        const buf = await res.arrayBuffer();
+        blob = new Blob([buf], { type: mime });
+      }
     }
 
     // sanity gate: a real song is MBs; anything smaller is junk we must not save
@@ -341,7 +455,7 @@ export async function removeDownload(id: string): Promise<boolean> {
     t.objectStore(META_STORE).delete(id);
     return true;
   });
-  if (ok) metasById.delete(id);
+  if (ok === true) metasById.delete(id);
   bump();
-  return ok;
+  return ok === true;
 }

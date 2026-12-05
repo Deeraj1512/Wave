@@ -8,30 +8,42 @@
  * (vertical list of rows).
  * Removed on the user's directive: Mixed for you, Trending, Liked songs.
  * No greeting header — the feed itself is the hello (user's call).
- *  - Quick picks = your replays + your personal-radio pool (seeded from your most
- *    played song, so the mix stays in YOUR musical universe) + a couple of outside
- *    discoveries — re-mixed on every page load. The songs change on every refresh;
- *    the language/taste anchor does NOT jump around (no Kannada-then-Hindi-then-
- *    Malayalam block rotation).
- *  - The exact set shown last refresh is remembered per tab and excluded, so every
- *    refresh visibly brings a new set of songs.
- *  - A shelf with nothing real to show simply doesn't render (or shows an honest
- *    loading skeleton while the fetch is in flight).
+ *
+ * FEED STABILITY (the user's law, enforced by src/lib/feedStore.ts):
+ *  - The feed is built ONCE per app-open (from your history + your picks) and
+ *    then FROZEN. Playing songs does NOT re-roll it — the old build recomputed
+ *    shelves from live history, so one play reordered `Listen again` and
+ *    re-ran the Quick-picks / More-to-explore effects.
+ *  - Rebuild happens on the NEXT app open (this module's build runs from the
+ *    latest listening history then) — or on a profile re-save, or a page
+ *    refresh. Never on playback.
+ *  - The last built sets hydrate from localStorage instantly at open: the
+ *    "ready set of songs" — Quick picks and More to explore are visible the
+ *    moment the app is, with one background swap when the fresh build lands.
+ *  - Mood chips stay interactive: picking a mood mixes a live list (that is a
+ *    user action, not feed mutation); returning to All restores the snapshot.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Music2, Play } from "lucide-react";
 import { QuickPick, SpeedDialTile } from "../Cards";
 import { usePlayer } from "@/lib/player";
-import { colorFor, MOOD_CHIPS } from "@/lib/data";
-import { searchApi, radioApi } from "@/lib/api";
-import { recentPlays, radioSeed, topArtists, subscribeHistory, historyVersion, seededRandom, seededShuffle, type RecentPlay } from "@/lib/history";
-import { radioArtists, artistImage, isArtistTrack } from "@/lib/artistCatalog";
+import { MOOD_CHIPS } from "@/lib/data";
+import { searchApi } from "@/lib/api";
 import { goToArtist } from "@/lib/goToArtist";
-import { catalogTracks } from "@/lib/catalog";
-import { getProfile, profileVersion, rankedTasteLangs, subscribeProfile } from "@/lib/profile";
-import { strictLangFilter, feedLangs, roundRobin, familiarWeave, familiarSet, rotateBy } from "@/lib/taste";
-import type { Track, Lang } from "@/lib/types";
+import { artistImage, radioArtists } from "@/lib/artistCatalog";
+import { getProfile, profileVersion, subscribeProfile } from "@/lib/profile";
+import { strictLangFilter } from "@/lib/taste";
+import { seededShuffle } from "@/lib/history";
+import {
+  ensureFeedBuilt,
+  getFeed,
+  subscribeFeed,
+  getFeedVersion,
+  uniq,
+  type FeedData,
+} from "@/lib/feedStore";
+import type { Track } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // Mood → search intent. Deliberately language-agnostic: the listener's language
@@ -50,96 +62,6 @@ const MOOD_QUERY: Record<string, string> = {
   "Road trip": "road trip songs",
   Sleep: "calm sleep songs",
 };
-
-// ── Per-tab memory of the last rendered sets → a refresh never repeats them. ──
-const QP_LAST = "wave.qp.last";
-const FRESH_LAST = "wave.fresh.last";
-const FORYOU_LAST = "wave.foryou.last";
-
-function lastIds(key: string): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    return new Set(JSON.parse(sessionStorage.getItem(key) ?? "[]") as string[]);
-  } catch {
-    return new Set();
-  }
-}
-
-function saveIds(key: string, tracks: Track[]) {
-  try {
-    sessionStorage.setItem(key, JSON.stringify(tracks.map((t) => t.id)));
-  } catch {
-    /* private mode — exclusion simply doesn't persist */
-  }
-}
-
-// ── Made-for-you cache — the shelf must never randomly vanish. ──
-// localStorage (survives restarts, unlike the sessionStorage exclusion
-// sets) holds the last SUCCESSFUL set, tagged with the profile it was
-// built for. Every visit hydrates from it INSTANTLY and refreshes in the
-// background; a failed or thin refresh keeps the cache on screen instead
-// of erasing the shelf (the "comes and gone" bug the user reported).
-const FORYOU_CACHE = "wave.foryou.cache.v2";
-
-function readForYouCache(key: string): Track[] | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = JSON.parse(localStorage.getItem(FORYOU_CACHE) ?? "null") as { key: string; tracks: Track[] } | null;
-    if (raw && raw.key === key && Array.isArray(raw.tracks) && raw.tracks.length > 0) return raw.tracks;
-  } catch {
-    /* corrupt cache = no cache */
-  }
-  return null;
-}
-
-function saveForYouCache(key: string, tracks: Track[]) {
-  try {
-    localStorage.setItem(FORYOU_CACHE, JSON.stringify({ key, tracks }));
-  } catch {
-    /* private mode — the shelf just rebuilds each visit */
-  }
-}
-
-/** History entry → playable Track (duration/plays unknown; cards don't show them).
- *  The language frozen at play time rides along — the strict feed lock reads it. */
-function histToTrack(h: RecentPlay): Track {
-  return {
-    id: h.id,
-    title: h.title,
-    artist: h.artist,
-    album: "",
-    duration: 0,
-    lang: h.lang as Track["lang"],
-    year: 0,
-    plays: "",
-    colors: colorFor(h.id),
-    cover: h.cover,
-  };
-}
-
-/** Identity key collapses id-swaps (mock id ↔ videoId) of the same song. */
-function keyOf(t: Track): string {
-  return `${t.title.toLowerCase().trim()}|${(t.artist.split(",")[0] || t.album).toLowerCase().trim()}`;
-}
-
-/** First-wins dedupe by song identity, preserving order; drops empty titles. */
-function uniq(tracks: Track[]): Track[] {
-  const seen = new Set<string>();
-  return tracks.filter((t) => {
-    if (!t.title) return false;
-    const k = keyOf(t);
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
-}
-
-/** Split a track list into fixed-size pages (4 rows / 9 dial cells per page). */
-function chunk<T>(arr: T[], n: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
-  return out;
-}
 
 /**
  * Horizontal page-carousel plumbing shared by the paged home shelves: native
@@ -242,35 +164,6 @@ function PageDots({ count, page, go, label }: { count: number; page: number; go:
   );
 }
 
-/**
- * The listener's language weights, derived from their OWN play history matched
- * against the live catalog's lang data (history entries don't store lang).
- * Weighted by play count + recency, so a current Telugu phase outweighs an old
- * Hindi one. Feeds rankedTasteLangs (profile picks merge on top, in pick
- * order) — an empty history with a profile still yields the picked order.
- */
-function historyLangWeights(plays: RecentPlay[], catalog: Track[]): Map<string, number> {
-  const langById = new Map<string, Lang>();
-  const langByKey = new Map<string, Lang>();
-  for (const t of catalog) {
-    if (!t.lang) continue;
-    langById.set(t.id, t.lang);
-    langByKey.set(keyOf(t), t.lang);
-  }
-  const score = new Map<string, number>();
-  const now = Date.now();
-  for (const p of plays) {
-    const lang =
-      langById.get(p.id) ??
-      langByKey.get(`${p.title.toLowerCase().trim()}|${(p.artist.split(",")[0] || "").toLowerCase().trim()}`) ??
-      p.lang;
-    if (!lang) continue;
-    const recency = 1 + Math.max(0, 1 - (now - p.at) / (21 * 864e5)); // 1..2, fades over 3 weeks
-    score.set(lang, (score.get(lang) ?? 0) + Math.min(p.n, 12) * recency);
-  }
-  return score;
-}
-
 function SkelQuickPicks() {
   return (
     <div className="mx-auto grid w-full max-w-[600px] grid-cols-3 gap-x-3 gap-y-4">
@@ -282,14 +175,6 @@ function SkelQuickPicks() {
       ))}
     </div>
   );
-}
-
-/** "812M" → number, for picking the artist's most-played song as the radio seed. */
-function playsToNum(p: string): number {
-  const m = p.trim().match(/^([\d.]+)\s*([KMB])?$/i);
-  if (!m) return 0;
-  const mult = m[2]?.toUpperCase() === "B" ? 1e9 : m[2]?.toUpperCase() === "M" ? 1e6 : m[2]?.toUpperCase() === "K" ? 1e3 : 1;
-  return (parseFloat(m[1]) || 0) * mult;
 }
 
 /**
@@ -423,6 +308,13 @@ function QuickPicksDial({ tracks }: { tracks: Track[] }) {
   );
 }
 
+/** Split a track list into fixed-size pages (4 rows / 9 dial cells per page). */
+function chunk<T>(arr: T[], n: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+  return out;
+}
+
 export function HomeScreen() {
   const { playTrack } = usePlayer();
   const [mood, setMood] = useState("All");
@@ -433,264 +325,57 @@ export function HomeScreen() {
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
     setMounted(true);
+    ensureFeedBuilt(); // one build per app-open; hydrated cache shows meanwhile
   }, []);
 
-  // Taste profile — version-tracked so saving/retaking onboarding re-rolls the feed.
+  // The frozen snapshot — one object per app-open; plays NEVER bump its version.
+  const feedV = useSyncExternalStore(subscribeFeed, getFeedVersion, () => 0);
+  const feed: FeedData | null = getFeed();
+
+  // Onboarding profile (For-you header + shelf presence) — version-tracked so a
+  // re-save re-rolls the feed via feedStore's own subscription.
   const profV = useSyncExternalStore(subscribeProfile, profileVersion, () => 0);
   const profile = useMemo(() => (mounted ? getProfile() : null), [mounted, profV]);
 
-  const histV = useSyncExternalStore(subscribeHistory, historyVersion, () => 0);
-  // One random seed per mount → every full-page refresh re-rolls the discovery mix,
-  // while staying stable across re-renders within the session.
-  const rnd = useMemo(() => seededRandom(mounted ? (Math.random() * 0x7fffffff) | 0 : 0), [mounted]);
-  const recent = useMemo(() => (mounted ? recentPlays(10) : []), [mounted, histV]);
-
-  // Personal-radio seed, snapshotted once per mount so mid-session plays never
-  // re-roll the shelves under the user's eyes (YTM home is static per load too).
-  const [seedInfo, setSeedInfo] = useState<RecentPlay | null | undefined>(undefined);
+  // ── Mood mixes — user-initiated only (a chip tap), never playback-driven ──
+  // Drawn from the SNAPSHOT's taste anchor + locked catalog slice; the effect's
+  // deps contain no history, so plays can't re-roll it either.
+  const [moodMix, setMoodMix] = useState<Track[] | null>(null);
   useEffect(() => {
-    if (mounted) setSeedInfo(radioSeed());
-  }, [mounted]);
-
-  // ── Pools ─────────────────────────────────────────────────────────────────
-  // Discovery pool: the shared live catalog (module-cached — one fetch per session).
-  const [discPool, setDiscPool] = useState<Track[] | null>(null);
-  useEffect(() => {
-    let alive = true;
-    catalogTracks()
-      .then((ts) => alive && setDiscPool(ts))
-      .catch(() => alive && setDiscPool([]));
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  // Personal radio pool — recommendations anchored to the user's most-played song.
-  // This is what keeps Quick picks inside the listener's own language/taste universe.
-  const [radioPool, setRadioPool] = useState<Track[] | null>(null);
-  useEffect(() => {
-    let alive = true;
-    if (seedInfo === undefined) return;
-    if (!seedInfo) {
-      setRadioPool([]); // no history yet — nothing to anchor to (cold start)
+    if (mood === "All") {
+      setMoodMix(null);
       return;
     }
-    setRadioPool(null);
-    radioApi(seedInfo.id, { title: seedInfo.title, artist: seedInfo.artist })
-      .then((ts) => alive && setRadioPool(uniq(ts.filter((t) => t.id !== seedInfo.id))))
-      .catch(() => alive && setRadioPool([]));
-    return () => {
-      alive = false;
-    };
-  }, [seedInfo]);
-
-  // Taste languages — snapshotted once per mount (like seedInfo) so mid-session
-  // plays never re-roll the mood mixes under the user's eyes. undefined = still
-  // resolving, null = no signal at all (cold start, no profile either).
-  // PROFILE FIRST: onboarding picks in pick order, then history weights. This
-  // list drives ORDERING only (mood-query prefix) — the feed's
-  // hard language lock reads feedLangs() (SELECTED languages only, below).
-  const [tasteLangs, setTasteLangs] = useState<Lang[] | undefined>(undefined);
-  useEffect(() => {
-    if (!mounted || tasteLangs !== undefined) return;
-    setTasteLangs(rankedTasteLangs(historyLangWeights(recentPlays(40), discPool ?? [])));
-  }, [mounted, discPool, tasteLangs]);
-  const tasteLang = tasteLangs === undefined ? undefined : (tasteLangs[0] ?? null);
-
-  // The feed's STRICT language set: the languages the user SELECTED at
-  // onboarding, in pick order (no profile → their own play history defines
-  // it). History never adds languages here — a couple of stray plays must not
-  // reopen a door the user closed. Every shelf below filters through it.
-  const feedL = useMemo(() => (mounted ? feedLangs() : ([] as Lang[])), [mounted, profV, histV]);
-  // The discovery catalog, already locked to the feed languages — every shelf
-  // that draws discovery rows reads this slice, never the raw catalog.
-  const discStrict = useMemo(() => (discPool ? strictLangFilter(discPool, feedL) : null), [discPool, feedL]);
-
-  // ── Made for you: the onboarding promise, kept. Songs BY the picked favorite
-  //    artists, in the picked languages, in pick order — round-robined across
-  //    artists (no hogging), re-rolled per refresh, spotlight rotating daily,
-  //    and history-weighted so artists you've actually played lead the cast.
-  //    Sits just below Quick picks (user's exact placement). ──
-  const [forYou, setForYou] = useState<Track[] | null>(null);
-  useEffect(() => {
-    if (!mounted) return;
-    const p = getProfile();
-    if (!p || p.skipped || p.artists.length === 0) {
-      setForYou([]); // no picks → shelf honestly absent, defaults take over
-      return;
-    }
+    if (!mounted || !feed) return; // feed still building → wait for its bump
     let alive = true;
-    // INSTANT HYDRATE — the last SUCCESSFUL set (tagged to this profile)
-    // shows immediately; the refresh below only ever SWAPS it for a fresh
-    // set. The shelf can no longer sit invisible while the network works,
-    // and a failed refresh keeps what's on screen ("comes and gone" fix).
-    const cacheKey = `${p.name}|${p.artists.map((a) => a.name).join("+")}|${p.langs.join("+")}`;
-    const cached = readForYouCache(cacheKey);
-    setForYou(cached ?? null); // cached set → visible at once; first run → honest skeleton
+    setMoodMix(null);
+    const tasteLang = feed.tasteLangs[0] ?? null;
+    const base = MOOD_QUERY[mood] ?? mood.toLowerCase();
+    const q = tasteLang ? `${tasteLang.toLowerCase()} ${base}` : base;
     (async () => {
       try {
-        // cast: onboarding picks — each WITH the language it was picked under —
-        // history-played artists bubbled up, day-rotated
-        const played = new Set(topArtists(12).map((a) => a.trim().toLowerCase()));
-        const cast = rotateBy(
-          p.artists
-            .map((a, i) => ({ name: a.name, lang: a.lang, w: (played.has(a.name.split(",")[0].trim().toLowerCase()) ? 2 : 0) + 1 / (i + 1) }))
-            .sort((a, b) => b.w - a.w),
-          Math.floor(Date.now() / 864e5)
-        ).slice(0, 8);
-
-        // fetch each featured artist's songs BIASED to the language they were
-        // picked under ("sid sriram telugu songs"), then the STRICT language
-        // lock keeps only ladder-PROVEN songs — a favorite's other-language
-        // songs (Sid Sriram's Hindi behind a Telugu pick) never enter the feed.
-        // NO presumption here: multilingual artists are the #1 leak shape, and
-        // measured on live data the proven pools still hold 12-29 tracks each
-        // (perArtist needs 7-16), so proven-only costs nothing.
-        // per-artist headroom scales down as the cast grows, so a 1-artist
-        // profile still fills the 7-page shelf (user wants 6-7 pages per
-        // category, not 2-3).
-        const perArtist = cast.length <= 2 ? 16 : 7;
-        // PARALLEL — every artist's search fires together (this used to run
-        // sequentially: 8 slow round-trips made the shelf feel missing most
-        // of the time). One shy artist must not sink the shelf; allSettled
-        // keeps the survivors.
-        const settled = await Promise.allSettled(
-          cast.map(async (c, ci) => {
-            let res = await searchApi(`${c.name} ${c.lang} songs`);
-            let theirs = strictLangFilter(
-              res.filter((t) => t.duration >= 45 && isArtistTrack(t, c.name)),
-              p.langs
-            );
-            if (theirs.length < 3) {
-              // biased query came back thin — plain retry, same strict door
-              const plain = await searchApi(`${c.name} songs`).catch(() => [] as Track[]);
-              const strict2 = strictLangFilter(
-                plain.filter((t) => t.duration >= 45 && isArtistTrack(t, c.name)),
-                p.langs
-              );
-              if (strict2.length > theirs.length) theirs = strict2;
-            }
-            const pool = [...theirs].sort((a, b) => playsToNum(b.plays) - playsToNum(a.plays)).slice(0, perArtist);
-            return { lang: c.lang, group: pool, ci };
-          })
-        );
-        if (!alive) return;
-        const built: Array<{ lang: Lang; group: Track[]; ci: number }> = [];
-        for (const r of settled) {
-          if (r.status === "fulfilled" && r.value.group.length > 0) built.push(r.value);
+        let ts = await searchApi(q);
+        ts = strictLangFilter(ts, feed.feedL, { presumptive: tasteLang ?? undefined });
+        if (ts.length < 24 && q !== base) {
+          const plain = await searchApi(base).catch(() => [] as Track[]);
+          ts = [...ts, ...strictLangFilter(plain, feed.feedL)]; // no presumption on the unprefixed query
         }
-
-        // groups in LANGUAGE PICK ORDER, then artist weight — the shelf
-        // breathes Telugu → Tamil → Telugu exactly the way the user ranked
-        const langRank = new Map(p.langs.map((l, i) => [l, i]));
-        built.sort((a, b) => (langRank.get(a.lang) ?? 99) - (langRank.get(b.lang) ?? 99) || a.ci - b.ci);
-        const groups = built.map((b) => seededShuffle(b.group, rnd));
-
-        const pool = roundRobin(groups, { take: 40 });
-        // FINAL strict pass — bias + presumption already held at every pool,
-        // this pass GUARANTEES it (defense in depth: the user's law is that no
-        // unselected language ever reaches the feed, for any reason).
-        const locked = strictLangFilter(pool, p.langs);
-        const last = lastIds(FORYOU_LAST);
-        let picks = locked.filter((t) => !last.has(t.id));
-        if (picks.length < 16) picks = locked; // thin pool → a repeat beats an empty shelf
-        picks = picks.slice(0, 28); // 7 swipe pages × 4 rows (user's ask)
-        if (alive && picks.length > 0) {
-          saveIds(FORYOU_LAST, picks);
-          saveForYouCache(cacheKey, picks);
-          setForYou(picks);
-        } else if (alive && !cached) {
-          setForYou([]); // nothing new AND nothing cached → honest empty; a cached shelf stays
-        }
+        if (alive) setMoodMix(seededShuffle(uniq(ts), feed.rnd).slice(0, 28)); // 7 swipe pages × 4 rows
       } catch {
-        if (alive && !cached) setForYou([]); // failed refresh → keep a hydrated cache
+        if (alive) setMoodMix([]);
       }
     })();
     return () => {
       alive = false;
     };
-  }, [mounted, profV, rnd]);
+  }, [mood, feedV, mounted, feed]);
 
-  // ── Quick picks: replays + personal radio + a few discoveries, re-mixed per
-  //    refresh; the previous refresh's exact set is excluded. Every pool is
-  //    locked to the SELECTED languages BEFORE mixing — the old "1-2 foreign
-  //    at a time" trickle is retired: no Hindi behind a Telugu pick, ever. ──
-  const [qp, setQp] = useState<Track[] | null>(null);
-  useEffect(() => {
-    if (!discStrict || !radioPool) return; // pools still loading → skeleton
-    const replays = strictLangFilter(uniq(recentPlays(24).map(histToTrack)), feedL).slice(0, 12);
-    const takenIds = new Set(replays.map((t) => t.id));
-    const radioTracks = strictLangFilter(uniq(radioPool.filter((t) => !takenIds.has(t.id))), feedL).slice(0, 24);
-    for (const t of radioTracks) takenIds.add(t.id);
-
-    // Anchored mix: mostly yours + 10 outside discoveries (already locked —
-    // discovery draws from the strict catalog slice). Cold start (no history):
-    // a discovery blend sampled song-by-song across the locked catalog.
-    const extraPool = discStrict.filter((t) => !takenIds.has(t.id));
-    const source =
-      replays.length > 0 || radioTracks.length > 0
-        ? [...replays, ...radioTracks, ...seededShuffle(extraPool, rnd).slice(0, 10)]
-        : extraPool;
-
-    const last = lastIds(QP_LAST);
-    let mix = seededShuffle(uniq(source), rnd).filter((t) => !last.has(t.id));
-    if (mix.length < 63) mix = seededShuffle(uniq([...mix, ...extraPool]), rnd).slice(0, 63);
-    // ongoing taste: the artists you picked / play most lead the dial — two
-    // familiar songs for every outside discovery, still re-shuffled per refresh
-    const fam = familiarSet();
-    const isFam = (t: Track) => fam.has(t.artist.split(",")[0].trim().toLowerCase());
-    const picks = familiarWeave(mix.filter(isFam), mix.filter((t) => !isFam(t)), 63); // seven full 3×3 speed-dial pages (user's ask: 6-7 pages per category)
-    saveIds(QP_LAST, picks);
-    setQp(picks);
-  }, [discStrict, radioPool, rnd, feedL]);
-
-  // ── Fresh picks: another re-roll, disjoint from Quick picks AND its own last set.
-  //    Mood chips steer it as mood intent + YOUR language (from play history) —
-  //    never a hard-coded language. The STRICT lock runs on every path: the
-  //    language-prefixed mood query presumes its own language for undetectable
-  //    rows; the plain fallback query does not. Falls back to the plain mood
-  //    query only if the language-prefixed one comes back empty. ──
-  const [fresh, setFresh] = useState<Track[] | null>(null);
-  useEffect(() => {
-    if (mood !== "All") {
-      if (tasteLang === undefined) return; // taste still resolving → wait, don't fire a language-less guess
-      let alive = true;
-      setFresh(null);
-      const base = MOOD_QUERY[mood] ?? mood.toLowerCase();
-      const q = tasteLang ? `${tasteLang.toLowerCase()} ${base}` : base;
-      (async () => {
-        try {
-          let ts = await searchApi(q);
-          ts = strictLangFilter(ts, feedL, { presumptive: tasteLang ?? undefined });
-          if (ts.length < 24 && q !== base) {
-            const plain = await searchApi(base).catch(() => [] as Track[]);
-            ts = [...ts, ...strictLangFilter(plain, feedL)]; // no presumption on the unprefixed query
-          }
-          if (alive) setFresh(seededShuffle(uniq(ts), rnd).slice(0, 28)); // 7 swipe pages × 4 rows
-        } catch {
-          if (alive) setFresh([]);
-        }
-      })();
-      return () => {
-        alive = false;
-      };
-    }
-    if (!discStrict || !radioPool) return;
-    const exclude = new Set([...lastIds(QP_LAST), ...lastIds(FRESH_LAST)]);
-    const radioPart = seededShuffle(uniq(strictLangFilter(radioPool, feedL)).filter((t) => !exclude.has(t.id)), rnd);
-    const radioIds = new Set(radioPart.map((t) => t.id));
-    const discPart = seededShuffle(discStrict.filter((t) => !exclude.has(t.id) && !radioIds.has(t.id)), rnd);
-    let mix = seededShuffle(uniq(radioPart.length > 0 ? [...radioPart.slice(0, 10), ...discPart.slice(0, 18)] : discPart), rnd);
-    if (mix.length < 28) {
-      const ids = new Set(mix.map((t) => t.id));
-      mix = [...mix, ...seededShuffle(discStrict.filter((t) => !ids.has(t.id)), rnd)];
-    }
-    const picks = mix.slice(0, 28); // 7 swipe pages × 4 rows (user's ask); every pool already passed the strict lock
-    saveIds(FRESH_LAST, picks);
-    setFresh(picks);
-  }, [mood, tasteLang, feedL, discStrict, radioPool, rnd]);
-
-  const leftOff = useMemo(() => recent.map(histToTrack), [recent]);
+  // Shown shelves: mood mix replaces More to explore while a chip is active.
+  const shownFresh = mood === "All" ? (feed ? feed.fresh : null) : moodMix;
+  const shownLabel = mood === "All" ? "More to explore" : `${mood} mix`;
+  const qp = feed ? feed.qp : null;
+  const forYou = feed ? feed.forYou : null;
+  const leftOff = feed ? feed.leftOff : [];
 
   return (
     <div className="space-y-10 pb-8">
@@ -712,41 +397,37 @@ export function HomeScreen() {
         ))}
       </div>
 
-      {/* More to explore — YTM's paged list shelf, now the FIRST shelf so
-          mood-chip taps visibly re-roll it: 4 song rows per page (YTM's
-          "Artist · 969M plays" sublines), swipe left for the next 4, thin
-          next-page peek at the edge, pill page dots below. Hidden entirely
-          when the fetch came back empty — never a blank shell. */}
-      {(fresh === null || fresh.length > 0) && (
-        <section aria-label={mood === "All" ? "More to explore" : `${mood} mix`}>
+      {/* More to explore — YTM's paged list shelf, first shelf so mood-chip taps
+          visibly re-roll it: 4 song rows per page, swipe left for the next 4,
+          pill page dots below. Hidden entirely when the build came back empty. */}
+      {(shownFresh === null || shownFresh.length > 0) && (
+        <section aria-label={shownLabel}>
           <div className="mb-4 flex items-center justify-between px-1">
-            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">
-              {mood === "All" ? "More to explore" : `${mood} mix`}
-            </h2>
-            {fresh !== null && fresh.length > 0 && (
+            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">{shownLabel}</h2>
+            {shownFresh !== null && shownFresh.length > 0 && (
               <button
-                onClick={() => fresh[0] && playTrack(fresh[0], fresh, mood === "All" ? "More to explore" : `${mood} mix`)}
+                onClick={() => shownFresh[0] && playTrack(shownFresh[0], shownFresh, shownLabel)}
                 className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-foreground/90 transition hover:bg-surface-2"
               >
                 <Play className="h-4 w-4" /> Play all
               </button>
             )}
           </div>
-          {fresh === null ? (
+          {shownFresh === null ? (
             <div className="space-y-2">
               {[...Array(4)].map((_, i) => (
                 <div key={i} className="h-16 animate-pulse rounded-lg bg-surface-2" />
               ))}
             </div>
           ) : (
-            <ExplorePages tracks={fresh} label={mood === "All" ? "More to explore" : `${mood} mix`} />
+            <ExplorePages tracks={shownFresh} label={shownLabel} />
           )}
         </section>
       )}
 
       {/* Quick picks — YTM's Speed dial: a 3×3 matrix of square art tiles, 9 per
-          page, swipe to the next page (pill dots below). Same re-mix contract as
-          before: the set changes on every refresh, the taste anchor does not. */}
+          page, swipe to the next page. FROZEN: identical until the next app
+          open rebuilds it — no mid-session re-rolls. */}
       {qp !== null && qp.length > 0 && (
         <section aria-label="Quick picks">
           <div className="mb-4 flex items-center justify-between px-1">
@@ -764,19 +445,17 @@ export function HomeScreen() {
       {qp === null && <SkelQuickPicks />}
 
       {/* Made for you — the onboarding-picks shelf, placed just BELOW Quick
-          picks (user's exact placement): their songs, their languages, in pick
-          order. Hydrates from the cache instantly and refreshes in place —
-          the skeleton shows only on a genuinely first, cache-less load.
-          Hidden when the user skipped onboarding or there is genuinely
-          nothing. */}
-      {mounted && profile && !profile.skipped && forYou === null && (
+          picks (user's exact placement). undefined = building (skeleton, but a
+          hydrated cache makes this rare), null = no onboarding profile (the
+          shelf is honestly absent), array = the frozen set. */}
+      {mounted && profile && !profile.skipped && forYou === undefined && (
         <div aria-hidden className="space-y-2">
           {[...Array(4)].map((_, i) => (
             <div key={i} className="h-16 animate-pulse rounded-lg bg-surface-2" />
           ))}
         </div>
       )}
-      {mounted && profile && !profile.skipped && forYou !== null && forYou.length > 0 && (
+      {mounted && profile && !profile.skipped && forYou !== null && forYou !== undefined && forYou.length > 0 && (
         <section aria-label="Made for you">
           <div className="mb-4 flex items-center justify-between px-1">
             <div>
@@ -803,7 +482,9 @@ export function HomeScreen() {
       <RadioShelf onArtist={(n) => goToArtist(n)} />
 
       {/* Listen again — real history, as a LIST of rows (the user's exact ask:
-          list type, not the square-box shelf). Tap a row → that song's radio. */}
+          list type, not the square-box shelf). FROZEN at build time — a play
+          during this session never shuffles it; the next app open rebuilds it
+          from the latest history. */}
       {leftOff.length > 0 && (
         <section aria-label="Listen again">
           <div className="mb-4 px-1">

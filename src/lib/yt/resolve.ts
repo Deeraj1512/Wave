@@ -20,6 +20,8 @@ export interface ResolvedStream {
   contentLength?: number;
   expiresAt: number;
   preview: boolean;
+  /** Track loudness vs platform target (dB) — feeds the Level-2 normalization. */
+  loudnessDb?: number;
 }
 
 type CacheEntry = ResolvedStream;
@@ -263,6 +265,7 @@ export async function resolveStream(
       contentLength: fmt.contentLength,
       expiresAt: Date.now() + URL_TTL,
       preview: !!c.preview,
+      loudnessDb: pr.loudnessDb,
     };
     cache.set(cacheKey(videoId, codec, quality), resolved);
     return resolved;

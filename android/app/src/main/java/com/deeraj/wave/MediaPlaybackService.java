@@ -123,6 +123,15 @@ public class MediaPlaybackService extends Service {
      *  moment a playing state genuinely arrives. */
     static volatile boolean dismissed = false;
 
+    /** Set when a transport command (play/next/prev) arrived while the WebView
+     *  was dead — the activity was torn down (app swiped from recents, OEM kill)
+     *  while the card kept living. The old behavior was SILENCE: the earbuds'
+     *  ▶ did nothing and the user had to find and open the app mid-workout.
+     *  Now dispatch() launches the app and plants this flag; the freshly
+     *  restored WebView consults getNativeState() and comes back AUDIBLE —
+     *  consumed exactly once, so a later manual open still restores paused. */
+    static volatile boolean pendingAutoPlay = false;
+
     private MediaSessionCompat session;
     private PowerManager.WakeLock wakeLock;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -508,7 +517,20 @@ public class MediaPlaybackService extends Service {
     /** dispatch with an optional numeric argument (the card's seek target, seconds). */
     private void dispatch(String action, double posSec) {
         WebView wv = webViewRef.get();
-        if (wv == null) return;
+        if (wv == null) {
+            // THE WEBVIEW IS GONE (activity torn down, app swiped from recents)
+            // while this card still lives. evaluateJavascript into nothing was
+            // the old behavior — earbuds ▶ after the activity died did nothing.
+            // For the commands that mean "I want music NOW" (play/next/prev),
+            // wake the app; the restore path reads pendingAutoPlay and resumes
+            // audible at the saved second. Pause/seek on a dead WebView are
+            // meaningless — stay silent for those.
+            if ("play".equals(action) || "next".equals(action) || "prev".equals(action)) {
+                pendingAutoPlay = true;
+                wakeActivity();
+            }
+            return;
+        }
         try {
             String posArg = Double.isNaN(posSec) ? "" : "," + posSec;
             String js = "(function(){try{if(typeof window.__waveMediaAction==='function'){window.__waveMediaAction('"
@@ -516,6 +538,29 @@ public class MediaPlaybackService extends Service {
             wv.evaluateJavascript(js, null);
         } catch (Exception ignored) {
             // activity torn down (app swiped away) — nothing to control
+            if ("play".equals(action) || "next".equals(action) || "prev".equals(action)) {
+                pendingAutoPlay = true;
+                wakeActivity();
+            }
+        }
+    }
+
+    /** Bring the (destroyed) activity back so the WebView player exists again.
+     *  Runs from the foreground service — NEW_TASK is required outside an
+     *  activity context; SINGLE_TOP/RESET_TASK_IF_NEEDED reuse the existing
+     *  task instead of stacking a second Wave. */
+    private void wakeActivity() {
+        try {
+            Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (open != null) {
+                open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                startActivity(open);
+            }
+        } catch (Exception ignored) {
+            // some OEMs block background activity starts — the user opens the
+            // app manually and pendingAutoPlay still makes that open resume
         }
     }
 

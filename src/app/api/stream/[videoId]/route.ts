@@ -23,6 +23,7 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ videoId: s
           bitrate: resolved.bitrate,
           contentLength: resolved.contentLength,
           preview: resolved.preview,
+          loudnessDb: resolved.loudnessDb,
           expiresInSeconds: Math.round((resolved.expiresAt - Date.now()) / 1000),
           urlHost: new URL(resolved.url).host,
         }

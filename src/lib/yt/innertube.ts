@@ -157,6 +157,9 @@ export interface PlayerResult {
   lengthSeconds?: number;
   musicVideoType?: string;
   videoId?: string;
+  /** Track loudness vs platform target (playerConfig.audioConfig.loudnessDb) —
+   *  the Level-2 normalization input. Positive = master is louder than target. */
+  loudnessDb?: number;
 }
 
 interface PlayerBody {
@@ -200,6 +203,8 @@ export async function player(c: InnertubeClient, videoId: string, timeoutMs = 90
       cipher: f.cipher,
     }));
     const vd = j.videoDetails;
+    const loudRaw = j.playerConfig?.audioConfig?.loudnessDb ?? j.playerConfig?.audioConfig?.perceptualLoudnessDb;
+    const loudnessDb = typeof loudRaw === "number" && Number.isFinite(loudRaw) ? loudRaw : undefined;
     return {
       ok: j.playabilityStatus?.status === "OK",
       status: j.playabilityStatus?.status,
@@ -211,6 +216,7 @@ export async function player(c: InnertubeClient, videoId: string, timeoutMs = 90
       lengthSeconds: vd?.lengthSeconds ? Number(vd.lengthSeconds) : undefined,
       musicVideoType: vd?.musicVideoType,
       videoId: vd?.videoId,
+      loudnessDb,
     };
   } catch (e: any) {
     return { ok: false, reason: e?.message ?? "player failed", formats: [] };

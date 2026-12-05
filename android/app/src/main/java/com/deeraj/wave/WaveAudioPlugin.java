@@ -133,12 +133,20 @@ public class WaveAudioPlugin extends Plugin {
      * service never died → running + playing → the player may resume audible.
      * After a kill the service is gone → running=false → the player must come
      * back PAUSED (song + position restored, user taps ▶), never auto-play.
+     *
+     * pendingAutoPlay (consumed here, exactly once) is a play/next/prev command
+     * that arrived while the WebView was dead — earbuds ▶ with the activity
+     * torn down. The service planted it AND launched the app; reporting it as
+     * `playing` once makes this very restore come back audible, which is what
+     * the user asked for when they pressed ▶.
      */
     @PluginMethod
     public void getNativeState(PluginCall call) {
         JSObject state = new JSObject();
+        boolean auto = MediaPlaybackService.pendingAutoPlay;
+        MediaPlaybackService.pendingAutoPlay = false;
         state.put("running", MediaPlaybackService.running);
-        state.put("playing", MediaPlaybackService.playingNow);
+        state.put("playing", MediaPlaybackService.playingNow || (MediaPlaybackService.running && auto));
         call.resolve(state);
     }
 

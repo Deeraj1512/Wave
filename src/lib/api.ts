@@ -664,6 +664,11 @@ export interface NativeStream {
   url: string;
   client: string;
   viaSibling: boolean;
+  /** quality truth for the Level-2/3 readout + normalization */
+  itag?: number;
+  bitrate?: number;
+  mimeType?: string;
+  loudnessDb?: number;
 }
 
 /**
@@ -691,7 +696,15 @@ export async function resolveNativeAudio(
       durationSec: duration ? Math.round(duration) : undefined,
     });
     if (!r) return null;
-    return { url: r.url, client: r.client, viaSibling: r.viaSibling };
+    return {
+      url: r.url,
+      client: r.client,
+      viaSibling: r.viaSibling,
+      itag: r.itag,
+      bitrate: r.bitrate,
+      mimeType: r.mimeType,
+      loudnessDb: r.loudnessDb,
+    };
   } catch {
     return null; // resolve is best-effort — callers fall back cleanly
   }
