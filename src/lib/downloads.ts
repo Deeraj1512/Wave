@@ -25,7 +25,7 @@
 
 import { useSyncExternalStore, useMemo } from "react";
 import type { Lang, Track } from "./types";
-import { audioUrlFor, browserSupportsOpus, IS_NATIVE, resolveNativeAudio } from "./api";
+import { audioUrlFor, browserSupportsOpus, IS_NATIVE, invalidateNativeAudio, resolveNativeAudio } from "./api";
 
 /** a real YouTube videoId — mock-catalog ids ("t01"-style) can't be downloaded */
 const VIDEO_ID_RE = /^[\w-]{11}$/;
@@ -159,7 +159,7 @@ if (typeof window !== "undefined") {
   void id;
 }
 
-// ── public read API ──────────────────────────────────────────────────────────
+// ── public read API ──────────────────────────────────────────────────────
 
 export function isDownloaded(id: string): boolean {
   return metasById.has(id);
@@ -221,7 +221,7 @@ export function useDownloadsList(): { metas: DownloadMeta[]; totalSize: number }
   }, [v]);
 }
 
-// ── download / remove ────────────────────────────────────────────────────────
+// ── download / remove ────────────────────────────────────────────────────
 
 /** percent emit — throttle so menus don't re-render on every 64 KB chunk */
 let lastEmitAt = 0;
@@ -235,20 +235,32 @@ function setProgress(id: string, received: number, total: number) {
   }
 }
 
-// ── NATIVE download transport (the stuck-at-0% fix) ──────────────────────────
+// ── NATIVE download transport — RANGE CHUNKS, HEADER-AGNOSTIC (batch24) ──────
 // The APK has no bundled server: the googlevideo URL is minted on-device and
 // fetched through CapacitorHttp's fetch patch. That bridge does NOT stream —
-// a whole-song GET (~15-45 MB) is buffered internally with no usable ReadableStream,
-// and huge transfers routinely hang or die silently: the menu sat at 0% forever
-// (progress only updates from streamed chunks) until the app was killed.
-// The fix is the transport YouTube itself serves: RANGE CHUNKS. 1.5 MB per
-// request, each a plain small GET the bridge handles reliably, each resolving
-// to a real ArrayBuffer → true byte-counted progress per chunk, per-chunk
-// timeouts + 2 retries (a flaky chunk never kills the whole download), and a
-// bounded total (Content-Range from the probe caps the loop).
+// a whole-song GET (~15-45 MB) is buffered internally with no usable
+// ReadableStream, and huge transfers routinely hang or die silently.
+//
+// batch23 moved to Range chunks, but the chunk loop was BOUND to the probe's
+// Content-Range header — and the bridge does not always surface that header.
+// A missing header made total=NaN → fall into a one-shot 30s GET of the whole
+// song — exactly the buffered huge transfer this transport exists to avoid —
+// which times out on mobile data and failed EVERY download ("Download failed"
+// every time, deterministically). Now every response shape has a path:
+//   206 + Content-Range  → byte-counted chunks with a known total (best case)
+//   206, no total        → open-ended chunks until one comes back SHORT or
+//                          empty, under hard byte/time caps
+//   200 (Range stripped) → the probe already carries the whole body — take it
+// Plus: per-chunk 25s timeout × 3 retries, and the caller retries the ENTIRE
+// download once with a freshly minted URL.
 const NATIVE_CHUNK_BYTES = 1_500_000;
-const NATIVE_CHUNK_TIMEOUT_MS = 20_000;
-const NATIVE_CHUNK_RETRIES = 2;
+const NATIVE_CHUNK_TIMEOUT_MS = 25_000;
+/** the probe may carry the whole file when Range is stripped — give it room */
+const NATIVE_PROBE_TIMEOUT_MS = 60_000;
+const NATIVE_CHUNK_RETRIES = 3;
+/** open-ended chunking caps (no Content-Range truth): 200 MB / 6 minutes */
+const NATIVE_MAX_BYTES = 200_000_000;
+const NATIVE_MAX_MS = 6 * 60 * 1000;
 
 function headerOf(res: Response, name: string): string | null {
   const v = res.headers.get(name);
@@ -267,10 +279,10 @@ function headerOf(res: Response, name: string): string | null {
 }
 
 /** One ranged GET with a hard timeout; returns the raw response. */
-async function nativeRangeGet(url: string, start: number, end: number): Promise<Response> {
+async function nativeRangeGet(url: string, start: number, end: number, timeoutMs = NATIVE_CHUNK_TIMEOUT_MS): Promise<Response> {
   const res = await fetch(url, {
     headers: { Range: `bytes=${start}-${end}` },
-    signal: AbortSignal.timeout(NATIVE_CHUNK_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`range ${res.status}`);
   return res;
@@ -296,46 +308,64 @@ async function nativeRangeChunk(url: string, start: number, end: number): Promis
 }
 
 /**
- * Download a song as sequential Range chunks. Resolves the assembled blob or
- * throws — the caller maps failure to a clean boolean (never a hang).
+ * Download a song as sequential Range chunks — HEADER-AGNOSTIC (batch24).
+ * Every response shape has a working path; nothing depends on the bridge
+ * forwarding Content-Range. Resolves the assembled blob or throws — the
+ * caller maps failure to a clean boolean (never a hang).
  */
 async function nativeChunkedDownload(
   url: string,
   id: string
 ): Promise<{ blob: Blob; mime: string }> {
-  // Probe: the first byte's Content-Range carries the total size
-  // ("bytes 0-0/15234567") — unknown totals can't bound the loop.
-  const probe = await nativeRangeGet(url, 0, 0);
+  // Probe bytes=0-0: a 206 with Content-Range gives the exact total; a 200
+  // means Range was stripped and the body already IS the whole song; a 206
+  // without a usable total still says "ranged works" — chunk open-ended.
+  const probe = await nativeRangeGet(url, 0, 0, NATIVE_PROBE_TIMEOUT_MS);
+  const mime = (headerOf(probe, "content-type") || "audio/webm").split(";")[0].trim();
+  const status = probe.status;
   const cr = headerOf(probe, "content-range") ?? "";
   const total = Number(cr.split("/")[1]);
-  if (!Number.isFinite(total) || total <= 0) {
-    // No Content-Range truth → one-shot fallback, still timeout-bounded
-    // (the old path without the hang: a fresh resolve URL + 30s cap).
-    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-    if (!res.ok) throw new Error(`download ${res.status}`);
-    const mime = (headerOf(res, "content-type") || "audio/webm").split(";")[0].trim();
-    const buf = await res.arrayBuffer();
+
+  if (status === 200) {
+    // Range ignored → this response body is the entire file, already fetched
+    // (the 60s probe timeout bounds it; the caller's retry covers a flaky
+    // network dying mid-body).
+    const buf = await probe.arrayBuffer();
+    if (buf.byteLength === 0) throw new Error("empty body");
     return { blob: new Blob([buf], { type: mime }), mime };
   }
 
-  const mime = (headerOf(probe, "content-type") || "audio/webm").split(";")[0].trim();
+  const knowTotal = Number.isFinite(total) && total > 0;
+  const startedAt = Date.now();
   const chunks: BlobPart[] = [];
   let received = 0;
-  for (let start = 0; start < total; start += NATIVE_CHUNK_BYTES) {
-    const end = Math.min(start + NATIVE_CHUNK_BYTES - 1, total - 1);
-    const { buf, status } = await nativeRangeChunk(url, start, end);
-    if (status === 200) {
-      // the server ignored Range and handed the WHOLE file — accept it wholesale
-      chunks.length = 0;
-      chunks.push(buf);
-      received = buf.byteLength;
-      setProgress(id, received, received);
-      break;
+  for (let start = 0; ; start += NATIVE_CHUNK_BYTES) {
+    if (knowTotal && start >= total) break;
+    if (!knowTotal && (received > NATIVE_MAX_BYTES || Date.now() - startedAt > NATIVE_MAX_MS)) break;
+    const end = knowTotal ? Math.min(start + NATIVE_CHUNK_BYTES - 1, total - 1) : start + NATIVE_CHUNK_BYTES - 1;
+    let buf: ArrayBuffer;
+    try {
+      const { buf: rbuf, status: st } = await nativeRangeChunk(url, start, end);
+      if (st === 200) {
+        // mid-loop whole-file handoff — everything just arrived at once
+        chunks.length = 0;
+        chunks.push(rbuf);
+        received = rbuf.byteLength;
+        setProgress(id, received, received);
+        break;
+      }
+      buf = rbuf;
+    } catch (e) {
+      if (!knowTotal && received > 0) break; // past the last chunk — done
+      throw e;
     }
+    if (buf.byteLength === 0) break; // nothing here — done
     chunks.push(buf);
     received += buf.byteLength;
-    setProgress(id, received, total);
-    if (received > total) break; // server over-delivered — we have everything
+    // progress: exact when the total is known; an honest estimate otherwise
+    setProgress(id, received, knowTotal ? total : Math.max(received * 2, received + NATIVE_CHUNK_BYTES));
+    if (knowTotal && received >= total) break;
+    if (!knowTotal && buf.byteLength < NATIVE_CHUNK_BYTES) break; // short chunk = last one
   }
   if (chunks.length === 0 || received === 0) throw new Error("no bytes");
   return { blob: new Blob(chunks, { type: mime }), mime };
@@ -358,58 +388,22 @@ async function doDownload(track: Track): Promise<boolean> {
   if (metasById.has(track.id)) return true;
   if (typeof fetch === "undefined" || typeof indexedDB === "undefined") return false;
 
-  // the lane the device already plays, but always HIGH quality — a download
-  // is one-time traffic, the saved copy should be the best one
-  let url: string;
-  if (IS_NATIVE) {
-    // APK: no bundled server — mint the googlevideo URL from THIS device
-    // (same chain/arm the player uses) and fetch it through the local
-    // interceptor, which returns real binary bytes.
-    const s = await resolveNativeAudio(track.id, track.title, track.artist, track.duration);
-    if (!s?.url) return false;
-    url = s.url;
-  } else {
-    // WEB: the same-origin proxy streams the lane directly.
-    const codec: "aac" | "opus" = browserSupportsOpus() ? "opus" : "aac";
-    url = audioUrlFor(track.id, track.title, track.artist, track.duration, codec, "high");
-  }
-
   progressById.set(track.id, 0);
   bump();
 
   try {
+    // One full attempt, then (native only) ONE more with a freshly minted URL:
+    // resolve failures (transient bot-gate), expired URLs and flaky CDN edges
+    // all recover on the second arm — a first-failure must not toast "failed"
+    // when one more arm would have landed the file.
     let blob: Blob;
     let mime: string;
-    if (IS_NATIVE) {
-      // APK: chunked Range transport — real progress, bounded time, retries.
-      const r = await nativeChunkedDownload(url, track.id);
-      blob = r.blob;
-      mime = r.mime;
-    } else {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`download ${res.status}`);
-      mime = (res.headers.get("content-type") || "audio/webm").split(";")[0].trim();
-      const total = Number(res.headers.get("content-length")) || 0;
-
-      if (res.body && typeof res.body.getReader === "function") {
-        const reader = res.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let received = 0;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            chunks.push(value);
-            received += value.byteLength;
-            setProgress(track.id, received, total);
-          }
-        }
-        blob = new Blob(chunks as unknown as BlobPart[], { type: mime });
-      } else {
-        // patched transports without a stream — one-shot, spinner only
-        const buf = await res.arrayBuffer();
-        blob = new Blob([buf], { type: mime });
-      }
+    try {
+      ({ blob, mime } = await downloadOnce(track));
+    } catch (first) {
+      if (!IS_NATIVE) throw first;
+      await invalidateNativeAudio(track.id).catch(() => {});
+      ({ blob, mime } = await downloadOnce(track));
     }
 
     // sanity gate: a real song is MBs; anything smaller is junk we must not save
@@ -446,6 +440,49 @@ async function doDownload(track: Track): Promise<boolean> {
     progressById.delete(track.id);
     bump();
   }
+}
+
+/**
+ * One transport attempt (resolve → fetch → assemble). Throws on failure; the
+ * caller owns progress bookkeeping and the retry policy.
+ */
+async function downloadOnce(track: Track): Promise<{ blob: Blob; mime: string }> {
+  // the lane the device already plays, but always HIGH quality — a download
+  // is one-time traffic, the saved copy should be the best one
+  if (IS_NATIVE) {
+    // APK: no bundled server — mint the googlevideo URL from THIS device
+    // (same chain/arm the player uses) and fetch it through the local
+    // interceptor, which returns real binary bytes.
+    const s = await resolveNativeAudio(track.id, track.title, track.artist, track.duration);
+    if (!s?.url) throw new Error("resolve failed");
+    return nativeChunkedDownload(s.url, track.id);
+  }
+  // WEB: the same-origin proxy streams the lane directly.
+  const codec: "aac" | "opus" = browserSupportsOpus() ? "opus" : "aac";
+  const url = audioUrlFor(track.id, track.title, track.artist, track.duration, codec, "high");
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`download ${res.status}`);
+  const mime = (res.headers.get("content-type") || "audio/webm").split(";")[0].trim();
+  const total = Number(res.headers.get("content-length")) || 0;
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        setProgress(track.id, received, total);
+      }
+    }
+    return { blob: new Blob(chunks as unknown as BlobPart[], { type: mime }), mime };
+  }
+  // patched transports without a stream — one-shot, spinner only
+  const buf = await res.arrayBuffer();
+  return { blob: new Blob([buf], { type: mime }), mime };
 }
 
 /** Delete the saved copy (Downloads page and menu "Remove download"). */
