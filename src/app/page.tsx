@@ -13,6 +13,7 @@ import { HomeScreen } from "@/components/screens/Home";
 import { SearchScreen } from "@/components/screens/Search";
 import { ExploreScreen } from "@/components/screens/Explore";
 import { LibraryScreen } from "@/components/screens/Library";
+import { SettingsScreen } from "@/components/screens/Settings";
 import { LikedView, UserPlaylistView } from "@/components/screens/PlaylistView";
 import { AlbumView } from "@/components/screens/AlbumView";
 import { ArtistView } from "@/components/screens/ArtistView";
@@ -51,7 +52,7 @@ function AppShell() {
   const [artistOverPlayer, setArtistOverPlayer] = useState<string | null>(null);
   const { current, expanded } = usePlayer();
 
-  // ── screen history ────────────────────────────────────────────────────────
+  // ── screen history ────────────────────────────────────────────────────
   // navigate() pushes the page you leave onto the stack; goBack() pops it.
   // This is what makes Back REAL everywhere: the album page's arrow, the
   // playlist arrows, AND the Android hardware back button all walk the same
@@ -206,6 +207,7 @@ function AppShell() {
               {screen.name === "album" && <AlbumView id={screen.id} onBack={goBack} />}
               {screen.name === "artist" && <ArtistView name={screen.id} onBack={goBack} />}
               {screen.name === "downloads" && <DownloadsView onBack={goBack} />}
+              {screen.name === "settings" && <SettingsScreen onBack={goBack} />}
             </div>
           </div>
         </main>

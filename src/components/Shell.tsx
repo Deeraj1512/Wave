@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useEffect, useMemo, useState } from "react";
-import { Compass, Heart, Home, Library, Music, Plus, Search } from "lucide-react";
+import { Compass, Heart, Home, Library, Music, Plus, Search, Settings } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { usePlayer } from "@/lib/player";
 import { createUserPlaylist, getUserPlaylists, subscribePlaylists } from "@/lib/playlists";
@@ -17,12 +17,14 @@ const NAV_ITEMS = [
 ];
 
 /**
- * YTM's top chrome: wordmark left, a rounded search pill (desktop only).
- * No corner utility icons — mobile reaches Search via the bottom nav tab,
- * keyboard help stays on "?", Library lives in the rail.
+ * YTM's top chrome: wordmark left, a rounded search pill (desktop only), and —
+ * batch24, the user's ask — a SETTINGS GEAR in the top-RIGHT corner, parallel
+ * to the Wave wordmark. It opens the Settings page (stream quality · normal
+ * loudness · equalizer), on every screen, mobile and desktop.
  */
 export function TopBar({ screen, navigate }: { screen: Screen; navigate: (s: Screen) => void }) {
   const onSearchScreen = screen.name === "search";
+  const onSettings = screen.name === "settings";
   return (
     <header className="relative z-30 flex min-h-14 shrink-0 items-center gap-3 bg-[var(--bg)] px-4 pt-[env(safe-area-inset-top)] sm:px-5">
       {/* brand — mark + wordmark */}
@@ -45,6 +47,20 @@ export function TopBar({ screen, navigate }: { screen: Screen; navigate: (s: Scr
         </button>
       )}
       {onSearchScreen && <div className="mx-auto hidden flex-1 md:block" />}
+
+      {/* settings — the gear, top-right corner on every screen (mobile included) */}
+      <button
+        onClick={() => navigate({ name: "settings" })}
+        aria-label="Settings"
+        aria-current={onSettings || undefined}
+        title="Settings — stream quality, loudness, equalizer"
+        className={cn(
+          "ml-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition md:ml-0",
+          onSettings ? "bg-surface-3 text-foreground" : "text-muted-foreground hover:bg-surface-3 hover:text-foreground"
+        )}
+      >
+        <Settings className="h-5 w-5" />
+      </button>
     </header>
   );
 }
@@ -191,4 +207,3 @@ export function BottomNav({ screen, navigate }: { screen: Screen; navigate: (s: 
     </nav>
   );
 }
-
