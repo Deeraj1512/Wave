@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Wave network security: cleartext allowed for LOOPBACK ONLY.
+
+  Why: the on-device AudioProxyServer (127.0.0.1) re-serves googlevideo bytes
+  with Access-Control-Allow-Origin headers so the WebView's Web-Audio graph
+  (EQ / loudness / speaker centering) can process native streams — without it
+  Chromium taints the sourced element and outputs silence. Everything remote
+  stays https-only (base-config cleartextTrafficPermitted="false").
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

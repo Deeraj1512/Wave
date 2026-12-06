@@ -145,6 +145,28 @@ public class WaveAudioPlugin extends Plugin {
     }
 
     /**
+     * Start (or report) Wave's on-device loopback media proxy. Returns { port }.
+     * The player then loads http://127.0.0.1:<port>/stream?url=<abs stream url>
+     * so the WebView's Web-Audio graph can process native streams — googlevideo
+     * sends no Access-Control-Allow-Origin headers, and a sourced element fed a
+     * direct stream outputs SILENCE (the EQ / loudness / speaker-stage killer).
+     * A failure here is NOT fatal: the player falls back to the raw direct lane
+     * (unprocessed audio beats silence). The proxy binds 127.0.0.1 only and
+     * allowlists googlevideo upstreams.
+     */
+    @PluginMethod
+    public void audioProxy(PluginCall call) {
+        int port = AudioProxyServer.shared().start();
+        if (port <= 0) {
+            call.reject("audio proxy unavailable");
+            return;
+        }
+        JSObject res = new JSObject();
+        res.put("port", port);
+        call.resolve(res);
+    }
+
+    /**
      * The freshly reloaded WebView's source of truth: is the native side still
      * actually playing? A pull-to-refresh reloads the page while the foreground
      * service never died → running + playing → the player may resume audible.

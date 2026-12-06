@@ -3,13 +3,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Lang, Track } from "./types";
 import { audioUrlFor, radioApi, searchApi, IS_NATIVE, resolveNativeAudio, invalidateNativeAudio, browserSupportsOpus } from "./api";
-import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState, type NativeQueueItem } from "./nativeBackground";
+import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState, getNativeAudioProxy, type NativeQueueItem } from "./nativeBackground";
 import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
 import { setPreferredCodec, getPreferredQuality } from "./yt/resolve";
-import { registerAudioElement, setStreamInfo, fadeIn } from "./audioEnhancer";
+import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, setStreamInfo, fadeIn } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
 import { getDownloadedAudio } from "./downloads";
@@ -509,33 +509,138 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     if (typeof window !== "undefined") (window as any).__dhunEngine = m; // debug handle
   }, []);
 
-  // lazily create the audio element (direct engine)
+  // ── audio elements: ONE active slot (audioRef), two holders ────────────────
+  //  - PROCESSED (default): plays CORS-CLEAN sources only — the web /api/audio
+  //    proxy, the on-device loopback proxy (APK), downloaded blobs. THIS is the
+  //    element the Web-Audio enhancer attaches to: a sourced element fed a
+  //    cross-origin stream with no ACAO headers (googlevideo direct) would be
+  //    tainted by Chromium and output SILENCE — every EQ/loudness/stereo fix
+  //    depends on this split.
+  //  - RAW (fallback): never sourced; plays direct googlevideo URLs when the
+  //    loopback proxy is unavailable. The enhancer follows the ACTIVE element
+  //    (setCurrentAudioElement): its effects simply no-op on the raw lane.
+  const processedElRef = useRef<HTMLAudioElement | null>(null);
+  const rawElRef = useRef<HTMLAudioElement | null>(null);
+  const armedEls = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
+
+  /** Listener contract (background bridge + pause anchor) — attached ONCE per element. */
+  const armListeners = useCallback((a: HTMLAudioElement) => {
+    if (armedEls.current.has(a)) return;
+    armedEls.current.add(a);
+    a.preload = "auto";
+    // Background-play bridge (APK): the native foreground service follows the
+    // element's audible state so Android never freezes the process mid-song.
+    // On web notifyPlayState is a no-op. Each event rides the exact position
+    // snapshot along so the card's seek bar anchors to truth (Android
+    // extrapolates the seconds in between itself).
+    const snap = () => ({
+      position: a.currentTime || 0,
+      duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : undefined,
+    });
+    a.addEventListener("playing", () => notifyPlayState(true, snap()));
+    a.addEventListener("pause", () => {
+      pausedAtRef.current = Date.now();
+      notifyPlayState(false, snap());
+    });
+    a.addEventListener("seeked", () => notifyPlayState(isPlayingRef.current, snap()));
+    a.addEventListener("ended", () => notifyPlayState(false));
+  }, []);
+
+  /**
+   * THE PREVIOUS BUG (EQ / loudness / stereo / fades all dead on-device):
+   * arming ran ONLY inside `if (!audioRef.current)` — but the JSX
+   * <audio ref={audioRef} hidden /> fills that ref at mount, BEFORE any
+   * effect, so the branch never executed. The enhancer was registered on an
+   * element that never played, the foreground-service listeners were never
+   * attached, and every sound control flipped with zero audible effect.
+   *
+   * Now: the active element is adopted (the JSX one on first call) or created,
+   * armed idempotently, and registered with the enhancer (WeakMap guards make
+   * re-registration a no-op). Returns the PROCESSED element — callers that
+   * need a specific lane use elementForSrc().
+   */
   const getAudio = useCallback(() => {
-    if (!audioRef.current) {
-      const a = new Audio();
-      a.preload = "auto";
-      // Background-play bridge (APK): the native foreground service follows the
-      // element's audible state so Android never freezes the process mid-song.
-      // On web notifyPlayState is a no-op. Each event rides the exact position
-      // snapshot along so the card's seek bar anchors to truth (Android
-      // extrapolates the seconds in between itself).
-      const snap = () => ({
-        position: a.currentTime || 0,
-        duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : undefined,
-      });
-      a.addEventListener("playing", () => notifyPlayState(true, snap()));
-      a.addEventListener("pause", () => {
-        pausedAtRef.current = Date.now();
-        notifyPlayState(false, snap());
-      });
-      a.addEventListener("seeked", () => notifyPlayState(isPlayingRef.current, snap()));
-      a.addEventListener("ended", () => notifyPlayState(false));
-      audioRef.current = a;
-      // Levels 2+3: wire the Web-Audio enhancer (loudness normalization, EQ,
-      // fade-in) to THIS element once, at creation.
-      registerAudioElement(a);
+    let a = processedElRef.current;
+    if (!a) {
+      const slot = audioRef.current;
+      // adopt the JSX-mounted element (React set the ref at mount) unless the
+      // slot currently holds the raw fallback element
+      a = slot && slot !== rawElRef.current ? slot : new Audio();
+      processedElRef.current = a;
     }
-    return audioRef.current;
+    armListeners(a);
+    // CORS mode for the MEDIA FETCH itself: without crossorigin=anonymous the
+    // element fetches in no-cors mode and the graph taints even through the
+    // loopback proxy (the proxy DOES answer ACAO:* — the element must ASK for
+    // CORS). Same-origin (web /api/audio) and blob: sources are unaffected.
+    // Set BEFORE any src assignment — safe for every processed-lane source.
+    a.crossOrigin = "anonymous";
+    audioRef.current = a;
+    registerAudioElement(a); // attach the Web-Audio graph (idempotent)
+    return a;
+  }, [armListeners]);
+
+  /** Raw lane — direct cross-origin streams; never routed through Web Audio. */
+  const getAudioRaw = useCallback(() => {
+    let a = rawElRef.current;
+    if (!a) {
+      a = new Audio();
+      rawElRef.current = a;
+    }
+    armListeners(a);
+    // NO crossorigin on the raw lane: direct googlevideo sends no ACAO headers,
+    // and a CORS-mode request would FAIL THE LOAD outright (no playback at
+    // all). Un-sourced + no-cors keeps the direct lane audible.
+    a.removeAttribute("crossorigin");
+    audioRef.current = a;
+    setCurrentAudioElement(a); // enhancer targets it WITHOUT a graph — no taint risk
+    return a;
+  }, [armListeners]);
+
+  /** Which element may carry this source without a Web-Audio taint. */
+  const elementForSrc = useCallback(
+    (src: string): HTMLAudioElement => {
+      if (IS_NATIVE && !isCorsCleanSrc(src)) return getAudioRaw();
+      return getAudio();
+    },
+    [getAudio, getAudioRaw]
+  );
+
+  /**
+   * The ACTIVE element — play/pause/seek/volume must act on whatever element
+   * actually carries playback. Once the raw lane is armed it stays active;
+   * getAudio() would wrongly swap the slot back to the processed element and
+   * pause/play the WRONG one. Only a never-armed session falls through to the
+   * processed default.
+   */
+  const activeAudio = useCallback((): HTMLAudioElement => {
+    const slot = audioRef.current;
+    if (slot && armedEls.current.has(slot)) return slot;
+    return getAudio();
+  }, [getAudio]);
+
+  // ── on-device loopback proxy (APK): the CORS-free pipe that lets Web Audio ──
+  // process googlevideo streams. googlevideo sends no Access-Control-Allow-
+  // Origin headers, so a sourced element fed a DIRECT stream outputs silence.
+  // The native AudioProxyServer (127.0.0.1) re-serves those bytes WITH the
+  // CORS header; the element loads the proxy URL in CORS mode
+  // (crossorigin=anonymous, set on the processed element at arming).
+  // No proxy (older WebView / port busy) → the
+  // raw lane plays direct, unprocessed — audio over silence, always.
+  const proxyPortRef = useRef<number | null>(null);
+  const nativeProxySrc = useCallback(async (url: string): Promise<string | null> => {
+    if (!IS_NATIVE) return null;
+    try {
+      if (proxyPortRef.current == null) {
+        const port = await getNativeAudioProxy();
+        proxyPortRef.current = port > 0 ? port : null;
+      }
+      const port = proxyPortRef.current;
+      return port ? `http://127.0.0.1:${port}/stream?url=${encodeURIComponent(url)}` : null;
+    } catch {
+      proxyPortRef.current = null;
+      return null;
+    }
   }, []);
 
   const clearSimTick = useCallback(() => {
@@ -865,6 +970,79 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // ── direct engine: load + play, with a hard timeout so gated resolves never stall ──
   /** generation token — a stale `{once}` listener from a superseded load must never act */
   const directLoadSeqRef = useRef(0);
+
+  // ── native takeover stream cache (the "close the app, music keeps going" fix) ──
+  // The OLD payload handed Android's MediaPlayer `https://localhost/api/audio/…`
+  // — the APK has NO server, so the takeover could never play (music died on
+  // close; no dynamic island). The service needs ABSOLUTE, ALREADY-RESOLVED
+  // stream URLs. The WebView caches every URL it resolves (per videoId) and
+  // prefetches the AAC lane for the current + next tracks in the background —
+  // Android's MediaPlayer handles MP4/AAC range-seeking most reliably.
+  const takeoverUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const takeoverPrefetchingRef = useRef<Set<string>>(new Set());
+
+  /**
+   * Re-push the APK card payload from CURRENT truth: the track-change effect
+   * fires before any resolve, so the service would otherwise keep remembering
+   * the PREVIOUS song's stream URL (closing the app restarted the wrong song).
+   * Called whenever the takeover cache gains a URL (current track resolved;
+   * each background prefetch completion).
+   */
+  const pushNativeCard = useCallback(() => {
+    if (!IS_NATIVE) return;
+    const cur = currentRef.current;
+    if (!cur) return;
+    try {
+      notifyNativeMedia({
+        title: cur.title,
+        artist: cur.artist,
+        album: (cur.album || cur.movie || "").trim(),
+        cover: cur.cover,
+        playing: isPlayingRef.current,
+        duration: cur.duration > 0 ? cur.duration : undefined,
+        streamUrl: takeoverUrlCacheRef.current.get(cur.id),
+        queue: queueRef.current
+          .slice(queueIndexRef.current + 1, queueIndexRef.current + 26)
+          .map((x) => {
+            const url = takeoverUrlCacheRef.current.get(x.id);
+            if (!url) return null; // unresolved track — the native queue skips it
+            const item: NativeQueueItem = {
+              title: x.title,
+              artist: x.artist,
+              album: (x.album || x.movie || "").trim() || undefined,
+              cover: x.cover,
+              duration: x.duration > 0 ? x.duration : undefined,
+              url,
+            };
+            return item;
+          })
+          .filter((x): x is NativeQueueItem => x !== null),
+      });
+    } catch {
+      /* the card is an enhancement — never break playback over it */
+    }
+  }, []);
+
+  const prefetchTakeoverUrls = useCallback((tracks: (Track | null | undefined)[]) => {
+    if (!IS_NATIVE) return;
+    for (const t of tracks) {
+      if (!t?.id || takeoverUrlCacheRef.current.has(t.id) || takeoverPrefetchingRef.current.has(t.id)) continue;
+      takeoverPrefetchingRef.current.add(t.id);
+      void (async () => {
+        try {
+          const r = await resolveNativeAudio(t.id, t.title, t.artist, t.duration, "aac");
+          if (r?.url) {
+            takeoverUrlCacheRef.current.set(t.id, r.url);
+            pushNativeCard(); // the service's queue gains this track's URL
+          }
+        } catch {
+          /* best-effort — a failed prefetch only means no takeover for that track */
+        } finally {
+          takeoverPrefetchingRef.current.delete(t.id); // allow a later retry
+        }
+      })();
+    }
+  }, [pushNativeCard]);
   const loadDirect = useCallback(
     (track: Track, opts?: { startAt?: number; paused?: boolean; pauseOnDenied?: boolean; restored?: boolean; directUrl?: string }) => {
       const startAt = Math.max(0, Math.floor(opts?.startAt ?? 0));
@@ -879,8 +1057,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       setProgressExact(0);
       setPreviewLimited(false);
       setBuffering(true);
-      const a = getAudio();
-      a.volume = volumeRef.current;
+      getAudio(); // adopt/prepare the default processed element; arm() picks the lane element
       const mySeq = ++directLoadSeqRef.current;
 
       const flipToEmbed = () => {
@@ -890,7 +1067,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           directTimerRef.current = null;
         }
         if (restored) {
-          a.pause();
+          audioRef.current?.pause();
           if (paused) {
             // restored-paused: hold — the song wasn't playing; one tap resumes it
             // at the saved second. Re-assert the display: the failed arm means no
@@ -911,7 +1088,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         // CRITICAL: the direct stream may still be live (slow resolve that lands late).
         // Pause it BEFORE the embed starts or both play at once — the classic glitch.
-        a.pause();
+        audioRef.current?.pause();
         if (engineRef.current === "direct") embedPlay(track);
       };
       const onLoaded = () => {
@@ -921,10 +1098,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           directTimerRef.current = null;
         }
         setBuffering(false);
+        const el = audioRef.current; // the element arm() actually picked
+        if (!el) return;
         // session-restore position — clamp inside the element's real length
-        if (startAt > 0 && Number.isFinite(a.duration) && a.duration > 0) {
+        if (startAt > 0 && Number.isFinite(el.duration) && el.duration > 0) {
           try {
-            a.currentTime = Math.min(startAt, Math.max(0, a.duration - 1));
+            el.currentTime = Math.min(startAt, Math.max(0, el.duration - 1));
           } catch {
             /* a mid-load seek can throw — the song just starts from 0 */
           }
@@ -932,31 +1111,48 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // duration truth-sync (same contract as the embed poll): the element's real
         // length is adopted the moment metadata lands — loadedmetadata fires before
         // playback — so the total is exact from the first tick and never flips mid-track
-        if (a.duration > 30 && Math.round(a.duration) !== track.duration) {
-          if (track.duration > 30 && a.duration < track.duration * 0.85) setPreviewLimited(true);
-          setQueue((q) => q.map((t) => (t.id === track.id ? { ...t, duration: Math.round(a.duration) } : t)));
+        if (el.duration > 30 && Math.round(el.duration) !== track.duration) {
+          if (track.duration > 30 && el.duration < track.duration * 0.85) setPreviewLimited(true);
+          setQueue((q) => q.map((t) => (t.id === track.id ? { ...t, duration: Math.round(el.duration) } : t)));
         }
       };
 
       /** attach the listener contract + stall timer + start playback (shared by both runtimes) */
       const arm = (src: string, onErr: () => void) => {
-        streamUrlRef.current = { id: track.id, url: src };
-        a.addEventListener("loadedmetadata", onLoaded, { once: true });
-        a.addEventListener("error", onErr, { once: true });
+        // The lane element is picked from the SOURCE: CORS-clean srcs (same-origin
+        // proxy, loopback proxy, blob) ride the processed element with the Web-Audio
+        // graph; direct googlevideo (native, no CORS headers) MUST ride the raw
+        // element — a sourced element fed a tainted stream outputs silence.
+        const el = elementForSrc(src);
+        el.volume = volumeRef.current;
+        // streamUrlRef drives session-restore: keep the RAW stream URL — a
+        // loopback proxy URL carries an ephemeral port that dies with the
+        // process, and restoring it would cost a needless error + re-resolve
+        let savedUrl = src;
+        if (src.startsWith("http://127.0.0.1:")) {
+          try {
+            savedUrl = new URL(src).searchParams.get("url") ?? src;
+          } catch {
+            /* keep the proxy URL — the error path re-resolves anyway */
+          }
+        }
+        streamUrlRef.current = { id: track.id, url: savedUrl };
+        el.addEventListener("loadedmetadata", onLoaded, { once: true });
+        el.addEventListener("error", onErr, { once: true });
         if (paused) {
           // session restore (was paused): arm the source at the saved position,
           // but never autoplay and never run the stall timer — the mini player
           // simply shows the song, one tap from continuing
-          a.src = src;
+          el.src = src;
           setBuffering(false);
           setIsPlaying(false);
           return;
         }
         if (directTimerRef.current) clearTimeout(directTimerRef.current);
         directTimerRef.current = setTimeout(flipToEmbed, 4000);
-        a.src = src;
+        el.src = src;
         fadeIn(220); // no click/pop on the first audible sample (Web-Audio fade)
-        a.play().catch((err: unknown) => {
+        el.play().catch((err: unknown) => {
           if (pauseOnDenied && (err as DOMException | undefined)?.name === "NotAllowedError") {
             // autoplay policy denied the fresh page — don't PARK the song: the
             // embed continues at the same second (muted if it must; the first tap
@@ -994,6 +1190,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       const armDirect = (src: string, onErr: () => void) => {
         if (directLoadSeqRef.current !== mySeq) return;
         clearTimeout(deadline);
+        // NATIVE: route cross-origin streams through the on-device loopback proxy
+        // so the processed element's Web-Audio graph stays legal (EQ / loudness /
+        // speaker stage audible). Falls back to the raw direct lane when the proxy
+        // cannot start — audio over silence, always.
+        if (IS_NATIVE && !isCorsCleanSrc(src)) {
+          void nativeProxySrc(src).then((proxied) => {
+            if (directLoadSeqRef.current !== mySeq) return; // superseded while wrapping
+            arm(proxied ?? src, onErr);
+          });
+          return;
+        }
         arm(src, onErr);
       };
       // Terminal fallback for BOTH runtimes is the embed engine (flipToEmbed
@@ -1078,6 +1285,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           if (!isLive()) return; // superseded, or the deadline already flipped to embed
           settled = true;
           if (!stream) return flipToEmbed();
+          // takeover cache: the resolved URL this device minted is what the native
+          // service must remember for the close-the-app takeover (dynamic island)
+          takeoverUrlCacheRef.current.set(track.id, stream.url);
+          prefetchTakeoverUrls([track, queueRef.current[queueIndexRef.current + 1], queueRef.current[queueIndexRef.current + 2]]);
+          // re-push the card payload NOW that this track's takeover URL exists
+          // (the track-change push fired BEFORE the resolve — see pushNativeCard)
+          pushNativeCard();
           // Level-2/3 truth: what the device is actually listening to (client,
           // codec lane, kbps) + the track's measured loudness → normalization.
           setStreamInfo({
@@ -1097,7 +1311,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
       })();
     },
-    [getAudio, embedPlay, stopSim, setEngineBoth, setProgressExact]
+    [getAudio, embedPlay, stopSim, setEngineBoth, setProgressExact, elementForSrc, nativeProxySrc, prefetchTakeoverUrls, pushNativeCard]
   );
 
   /** generation token — a superseded async load (old song's id-swap search landing late)
@@ -1575,7 +1789,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       else ytEmbed.play();
       return;
     }
-    const a = getAudio();
+    const a = activeAudio();
     if (a.error) {
       // dead element (failed load / restored session on a gated network) — a.play()
       // on it is a silent no-op forever; resolve a fresh stream instead
@@ -1695,10 +1909,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setProgressExact(sec);
         return;
       }
-      const a = getAudio();
+      const a = activeAudio();
       if (a.duration && Number.isFinite(a.duration)) a.currentTime = sec;
     },
-    [getAudio, setProgressExact]
+    [activeAudio, setProgressExact]
   );
 
   const setVolume = useCallback(
@@ -1710,13 +1924,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       } catch {
         /* private mode */
       }
-      const a = getAudio();
+      const a = activeAudio();
       a.volume = v;
       ytEmbed.setVolume(v);
       // volume slider is a user gesture — recover from a muted autoplay naturally
       ytEmbed.unmuteNow();
     },
-    [getAudio]
+    [activeAudio]
   );
 
   /** explicit recovery from the muted-autoplay fallback ("tap for sound" pill) */
@@ -2018,10 +2232,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // and the native player auto-advances through the remembered queue.
   // The AAC lane (not the WebView's opus) is used on purpose: Android's
   // MediaPlayer handles MP4/AAC range-seeking the most reliably.
+  // THE FIX (dynamic island): the payload used to carry
+  // `${window.location.origin}/api/audio/…` — a URL only a SERVER can serve, and
+  // the APK has none, so Android's MediaPlayer could never open it and closing
+  // the app always killed the music. Now it carries the RESOLVED googlevideo URL
+  // from the takeover cache (AAC lane, minted by this device — same IP the
+  // service will stream from).
   const nativeTakeoverUrl = useCallback((t: Track | null | undefined) => {
-    if (!t || typeof window === "undefined") return undefined;
+    if (!t) return undefined;
     try {
-      return `${window.location.origin}${audioUrlFor(t.id, t.title, t.artist, t.duration, "aac", "high")}`;
+      return takeoverUrlCacheRef.current.get(t.id);
     } catch {
       return undefined;
     }
@@ -2032,14 +2252,25 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const items = queueRef.current.slice(start, start + 25);
     if (items.length === 0) return undefined;
     try {
-      return items.map((x) => ({
-        title: x.title,
-        artist: x.artist,
-        album: (x.album || x.movie || "").trim() || undefined,
-        cover: x.cover,
-        duration: x.duration > 0 ? x.duration : undefined,
-        url: `${window.location.origin}${audioUrlFor(x.id, x.title, x.artist, x.duration, "aac", "high")}`,
-      }));
+      // only tracks with an ALREADY-RESOLVED url go to the native queue — the
+      // Java side skips items without one, and a dead localhost URL would just
+      // make its MediaPlayer error out mid-queue
+      const resolved = items
+        .map((x) => {
+          const url = takeoverUrlCacheRef.current.get(x.id);
+          if (!url) return null;
+          const item: NativeQueueItem = {
+            title: x.title,
+            artist: x.artist,
+            album: (x.album || x.movie || "").trim() || undefined,
+            cover: x.cover,
+            duration: x.duration > 0 ? x.duration : undefined,
+            url,
+          };
+          return item;
+        })
+        .filter((x): x is NativeQueueItem => x !== null);
+      return resolved.length > 0 ? resolved : undefined;
     } catch {
       return undefined;
     }

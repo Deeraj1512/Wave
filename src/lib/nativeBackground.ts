@@ -60,6 +60,11 @@ type WaveAudioPlugin = {
   update?: (meta: NativeMediaMeta & Record<string, unknown>) => unknown;
   requestNotificationPermission?: () => unknown;
   getNativeState?: () => Promise<{ running?: boolean; playing?: boolean }>;
+  /** Starts (or reports) the on-device loopback HTTP proxy that re-serves
+   *  googlevideo bytes with Access-Control-Allow-Origin: * — the CORS-free
+   *  pipe that lets the WebView's Web-Audio graph (EQ / loudness / speaker
+   *  stage) process native streams instead of outputting silence. */
+  audioProxy?: () => Promise<{ port?: number }>;
 };
 
 type CapShape = {
@@ -203,6 +208,26 @@ export async function getNativePlaybackState(): Promise<
     return { running: !!st.running, playing: !!st.playing };
   } catch {
     return null;
+  }
+}
+
+/**
+ * The on-device loopback proxy port (APK only), or -1 when unavailable.
+ * googlevideo sends NO Access-Control-Allow-Origin headers, so Chromium taints
+ * (silences) any Web-Audio graph fed a direct stream. The proxy re-serves the
+ * same bytes on 127.0.0.1 WITH the CORS header; the player then loads
+ * http://127.0.0.1:<port>/stream?url=<absolute stream url> on the processed
+ * element and EQ / loudness normalization / speaker centering become audible.
+ * A -1 here is NOT fatal: the player falls back to the raw direct lane.
+ */
+export async function getNativeAudioProxy(): Promise<number> {
+  const p = plugin() as (WaveAudioPlugin & { audioProxy?: () => Promise<{ port?: number }> }) | undefined;
+  if (!p || typeof p.audioProxy !== "function") return -1;
+  try {
+    const r = await p.audioProxy();
+    return typeof r?.port === "number" && r.port > 0 ? r.port : -1;
+  } catch {
+    return -1;
   }
 }
 

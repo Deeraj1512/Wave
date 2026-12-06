@@ -677,6 +677,11 @@ export interface NativeStream {
  * the URL is minted from THIS device's IP, so googlevideo serves it directly
  * to the <audio> element (media elements need no CORS).
  *
+ * `codec` selects the lane: default (undefined) follows the app's preferred
+ * codec for playback; the native takeover prefetch passes "aac" — Android's
+ * MediaPlayer handles MP4/AAC range-seeking the most reliably when it takes
+ * over playback after the app is closed.
+ *
  * NATIVE ONLY: in a plain browser music.youtube.com sends no CORS headers, so
  * this chain's fetches are doomed — the player only calls this when IS_NATIVE.
  * Hard contract: resolves to null on ANY failure — it must never throw into
@@ -686,7 +691,8 @@ export async function resolveNativeAudio(
   id: string,
   title?: string,
   artist?: string,
-  duration?: number
+  duration?: number,
+  codec?: "aac" | "opus"
 ): Promise<NativeStream | null> {
   try {
     const { resolveStreamSmart } = await import("./yt/resolve");
@@ -694,6 +700,7 @@ export async function resolveNativeAudio(
       title,
       artist,
       durationSec: duration ? Math.round(duration) : undefined,
+      ...(codec ? { codec } : {}),
     });
     if (!r) return null;
     return {

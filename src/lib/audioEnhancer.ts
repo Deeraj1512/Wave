@@ -442,6 +442,14 @@ export function applyLoudnessDb(loudnessDb: number | undefined | null): void {
   bump();
 }
 
+/**
+ * setNormalize — the Settings switch. THE PREVIOUS BUG: this called
+ * applyLoudnessDb(lastLoudnessDb), which EARLY-RETURNS (no bump!) when no song
+ * had provided loudness data yet — the switch froze in its old render state
+ * until some OTHER control bumped the store (which read as "toggling EQ toggles
+ * loudness" — the cross-talk the user saw). It must update the graph itself
+ * and ALWAYS bump, even before the first song.
+ */
 export function setNormalize(on: boolean): void {
   normalizeOn = on;
   try {
@@ -449,7 +457,20 @@ export function setNormalize(on: boolean): void {
   } catch {
     /* private mode */
   }
-  applyLoudnessDb(lastLoudnessDb);
+  // recompute the factor here (applyLoudnessDb early-returns without data)
+  normFactor =
+    on && lastLoudnessDb !== null && Number.isFinite(lastLoudnessDb)
+      ? Math.min(1, Math.pow(10, -Math.max(-12, Math.min(12, lastLoudnessDb)) / 20))
+      : 1;
+  const g = currentGraph();
+  if (g) {
+    try {
+      g.normGain.gain.setTargetAtTime(normFactor, g.ctx.currentTime, 0.2);
+    } catch {
+      g.normGain.gain.value = normFactor;
+    }
+  }
+  bump(); // ALWAYS — the switch must move the moment it is tapped
 }
 
 let lastLoudnessDb: number | null = null;
@@ -511,10 +532,46 @@ export function getStreamInfo(): StreamInfo | null {
   return streamInfo;
 }
 
-/** The player registers the live element so EQ/normalization/fades hit it. */
+/**
+ * The player registers the live element so EQ/normalization/fades hit it.
+ * This attaches the Web-Audio graph — ONLY for elements that will play
+ * CORS-CLEAN sources (same-origin proxy, on-device loopback proxy, blob).
+ * A MediaElementSource over a cross-origin stream with no ACAO headers
+ * (googlevideo) is tainted by Chromium → SILENCE. Raw/direct lanes must
+ * register with setCurrentAudioElement() instead.
+ */
 export function registerAudioElement(el: HTMLAudioElement | null): void {
   currentEl = el;
   if (el) attachEnhancer(el);
+}
+
+/**
+ * Point the enhancer at the active element WITHOUT attaching a graph — the
+ * raw/direct lane (tainted googlevideo). Fades and normalization become
+ * no-ops there; switching back to the processed lane re-registers it and
+ * the existing graph (WeakMap) is adopted, never rebuilt.
+ */
+export function setCurrentAudioElement(el: HTMLAudioElement | null): void {
+  currentEl = el;
+}
+
+/**
+ * CORS-CLEAN source kinds the processed element may carry. Anything else
+ * played on a SOURCED element outputs silence — the player must swap to a
+ * raw element first (see player.tsx elementForSrc).
+ */
+export function isCorsCleanSrc(src: string): boolean {
+  try {
+    if (typeof window === "undefined") return false;
+    if (src.startsWith("blob:") || src.startsWith("data:") || src.startsWith("/")) return true;
+    const origin = window.location.origin;
+    if (src.startsWith(`${origin}/`)) return true;
+    // the on-device loopback proxy (WaveAudio.audioProxy) — Wave's own server,
+    // answers Access-Control-Allow-Origin: *
+    return /^http:\/\/127\.0\.0\.1:\d+\//.test(src);
+  } catch {
+    return false;
+  }
 }
 
 /** Called when a fresh page-load element replaces the old one. */
