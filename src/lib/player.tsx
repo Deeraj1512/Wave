@@ -9,7 +9,7 @@ import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
 import { setPreferredCodec, getPreferredQuality } from "./yt/resolve";
-import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, setStreamInfo, fadeIn } from "./audioEnhancer";
+import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
 import { getDownloadedAudio } from "./downloads";
