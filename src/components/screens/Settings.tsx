@@ -32,9 +32,10 @@
  */
 
 import { useRef, useState, useSyncExternalStore } from "react";
-import { ArrowLeft, AudioLines, ChevronDown, Gauge, Speaker, Volume2 } from "lucide-react";
+import { Activity, ArrowLeft, AudioLines, ChevronDown, Gauge, Speaker, Volume2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getPreferredQuality, setPreferredQuality, subscribeQuality, type PreferredQuality } from "@/lib/yt/resolve";
+import { getPlaybackHealth, healthVersion, subscribeHealth, type PlaybackHealth } from "@/lib/playbackHealth";
 import {
   EQ_FREQUENCY_LABELS,
   EQ_PRESET_NAMES,
@@ -143,6 +144,90 @@ function SettingsRow({
 function SectionLabel({ children }: { children: React.ReactNode }) {
   return (
     <p className="px-1.5 pb-1 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">{children}</p>
+  );
+}
+
+/** One plain-English line of the playback-health card. */
+function HealthRow({ label, value, warn }: { label: string; value: string; warn?: boolean }) {
+  return (
+    <div className="flex items-start justify-between gap-3 py-1.5">
+      <span className="shrink-0 text-xs font-medium text-muted-foreground">{label}</span>
+      <span
+        className={cn(
+          "min-w-0 text-right text-xs font-bold leading-snug",
+          warn ? "text-[#ff6b4a]" : "text-foreground"
+        )}
+      >
+        {value}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * PLAYBACK HEALTH (batch29) — the flight recorder, rendered. When a song ever
+ * "shows but never plays", this card says WHICH link of the chain failed:
+ * the resolver (per-client YouTube answers), the bot-gate, the on-device
+ * proxy, or the engine that finally delivered (direct / embed / sim).
+ */
+function PlaybackHealthCard() {
+  useSyncExternalStore(subscribeHealth, healthVersion, () => 0);
+  const h: PlaybackHealth = getPlaybackHealth();
+
+  const engineText =
+    h.engine === "direct"
+      ? "Direct stream — full quality"
+      : h.engine === "embed"
+        ? "YouTube's embedded player"
+        : h.engine === "sim"
+          ? "Simulated preview (no audio available)"
+          : "Idle — nothing played yet";
+  const gateText = h.gateLikely
+    ? "YouTube's bot wall is active — the embedded player is carrying playback until it lifts"
+    : h.breakerSecs > 0
+      ? `Cooling down ${h.breakerSecs}s after gated responses, then self-retries`
+      : "Healthy — stream URLs resolve";
+  const proxyText = h.proxyDegraded
+    ? "Degraded — audio plays direct (EQ/normalization bypassed for ~10 min)"
+    : h.proxyPort
+      ? `Running on port ${h.proxyPort} — EQ + speaker stage active`
+      : "Not in use";
+
+  return (
+    <div className="rounded-2xl border border-border bg-surface-2 px-4 py-4">
+      <div className="mb-1.5 flex items-center justify-between">
+        <p className="flex items-center gap-2 text-sm font-bold text-foreground">
+          <Activity className="h-4 w-4 text-[#ff6b4a]" />
+          Playback health
+        </p>
+        <span className="text-[11px] font-medium text-muted-foreground">
+          {h.lastTrackTitle ? `last: ${h.lastTrackTitle}` : "tap a song to populate"}
+        </span>
+      </div>
+      <HealthRow label="Engine" value={engineText} />
+      <HealthRow label="Stream resolve" value={gateText} warn={h.gateLikely || h.breakerSecs > 0} />
+      <HealthRow label="Audio proxy" value={proxyText} warn={h.proxyDegraded} />
+      {h.lastProblem && <HealthRow label="Status" value={h.lastProblem} warn />}
+      {h.chain.length > 0 && (
+        <div className="mt-2 border-t border-border pt-2">
+          <p className="pb-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+            Last resolve attempt
+          </p>
+          <div className="space-y-0.5">
+            {h.chain.slice(0, 6).map((s, i) => (
+              <p key={`${s.client}-${i}`} className="truncate text-[10px] font-medium tabular-nums text-muted-foreground">
+                {s.client} · {s.status}
+                {s.reason ? ` · ${s.reason}` : ""}
+              </p>
+            ))}
+          </div>
+        </div>
+      )}
+      <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
+        If a song ever refuses to play, open this card and send me a screenshot — it shows the exact failing link
+        instead of a guess.
+      </p>
+    </div>
   );
 }
 
@@ -393,6 +478,11 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
             Only if a device still leans: slide toward the quieter speaker. It applies while the song plays.
           </p>
         </div>
+      </div>
+
+      <div className="space-y-3">
+        <SectionLabel>Diagnostics</SectionLabel>
+        <PlaybackHealthCard />
       </div>
 
       <p className="px-1 text-xs leading-relaxed text-muted-foreground">

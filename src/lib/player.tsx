@@ -9,6 +9,7 @@ import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
 import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
+import { recordEngine, recordTrackTitle, recordProxy, recordProblem } from "./playbackHealth";
 import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
@@ -507,6 +508,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     engineRef.current = m;
     setEngine(m);
     if (typeof window !== "undefined") (window as any).__dhunEngine = m; // debug handle
+    recordEngine(m); // playback-health flight recorder (Settings readout)
   }, []);
 
   // ── audio elements: ONE active slot (audioRef), two holders ────────────────
@@ -648,16 +650,33 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const proxyDisabledUntilRef = useRef(0);
   const nativeProxySrc = useCallback(async (url: string): Promise<string | null> => {
     if (!IS_NATIVE) return null;
-    if (Date.now() < proxyDisabledUntilRef.current) return null; // degraded — raw lane
-    try {
+    if (Date.now() < proxyDisabledUntilRef.current) {
+      recordProxy(null, true);
+      return null; // degraded — raw lane
+    }
+    // BATCH29 HARDENING: the plugin call must ALWAYS settle. A Capacitor bridge
+    // lost mid-call (WebView teardown race) can leave this promise pending
+    // forever — and armDirect clears its 8 s deadline before waiting here, so a
+    // hung call meant NO stall timer ever armed: buffering spinner forever (the
+    // "just showing, just freezing" shape). Race a 2.5 s cap; losing the race
+    // simply plays the SAME bytes direct on the raw lane — audible, unprocessed.
+    const portQuery = (async () => {
       if (proxyPortRef.current == null) {
         const port = await getNativeAudioProxy();
         proxyPortRef.current = port > 0 ? port : null;
       }
-      const port = proxyPortRef.current;
+      return proxyPortRef.current;
+    })();
+    try {
+      const port = await Promise.race([
+        portQuery,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+      ]);
+      recordProxy(port, false);
       return port ? `http://127.0.0.1:${port}/stream?url=${encodeURIComponent(url)}` : null;
     } catch {
       proxyPortRef.current = null;
+      recordProxy(null, false);
       return null;
     }
   }, []);
@@ -746,6 +765,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const notifyBlocked = useCallback(() => {
     if (blockedNotifiedRef.current) return;
     blockedNotifiedRef.current = true;
+    recordProblem("Every engine refused to start this song — playback parked paused (see the health card below)");
     if (typeof window !== "undefined") window.dispatchEvent(new Event("dhun:playback-blocked"));
   }, []);
 
@@ -1079,6 +1099,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // the song the user last heard STAYS on screen exactly where they left it
       const restored = opts?.restored ?? false;
       lastLoadAtRef.current = Date.now(); // rescues consult this — no double-loads
+      recordTrackTitle(track.title); // flight recorder: which song the chain is working on
       stopSim();
       setEngineBoth("direct");
       setProgressExact(0);
@@ -1308,6 +1329,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           // else goes STRAIGHT to the embed engine instead of staring at the spinner.
           if (IS_NATIVE && isGateLikely()) {
             settled = true;
+            recordProblem("YouTube's bot wall is active — playing through YouTube's own embedded player");
             return flipToEmbed();
           }
           if (!IS_NATIVE) {
@@ -1348,6 +1370,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               lastGateNoticeAtRef.current = Date.now();
               window.dispatchEvent(new Event("dhun:stream-gated"));
             }
+            recordProblem(
+              isGateLikely()
+                ? "YouTube's bot wall refused stream URLs — playing through YouTube's own embedded player"
+                : "Stream resolve returned nothing usable — playing through YouTube's own embedded player"
+            );
             return flipToEmbed();
           }
           // takeover cache: the resolved URL this device minted is what the native
