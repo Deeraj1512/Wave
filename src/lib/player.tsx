@@ -9,7 +9,6 @@ import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
 import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
-import { recordEngine, recordTrackTitle, recordProxy, recordProblem } from "./playbackHealth";
 import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn, enhancerSilentRisk } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
@@ -508,7 +507,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     engineRef.current = m;
     setEngine(m);
     if (typeof window !== "undefined") (window as any).__dhunEngine = m; // debug handle
-    recordEngine(m); // playback-health flight recorder (Settings readout)
   }, []);
 
   // ── audio elements: ONE active slot (audioRef), two holders ────────────────
@@ -664,7 +662,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const nativeProxySrc = useCallback(async (url: string): Promise<string | null> => {
     if (!IS_NATIVE) return null;
     if (Date.now() < proxyDisabledUntilRef.current || Date.now() < graphDisabledUntilRef.current) {
-      recordProxy(null, true);
       return null; // degraded (proxy failures or batch30 graph strikes) — raw lane
     }
     // BATCH29 HARDENING: the plugin call must ALWAYS settle. A Capacitor bridge
@@ -685,11 +682,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         portQuery,
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
       ]);
-      recordProxy(port, false);
       return port ? `http://127.0.0.1:${port}/stream?url=${encodeURIComponent(url)}` : null;
     } catch {
       proxyPortRef.current = null;
-      recordProxy(null, false);
       return null;
     }
   }, []);
@@ -721,7 +716,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (graphFailStreakRef.current >= 2) {
         graphDisabledUntilRef.current = Date.now() + 10 * 60_000;
       }
-      recordProblem("The audio engine went silent — replaying this song direct (sound first, EQ bypassed)");
       const rescue = rescueRef.current;
       rescueRef.current = () => {}; // one shot — the next arm re-arms it
       rescue();
@@ -813,7 +807,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const notifyBlocked = useCallback(() => {
     if (blockedNotifiedRef.current) return;
     blockedNotifiedRef.current = true;
-    recordProblem("Every engine refused to start this song — playback parked paused (see the health card below)");
     if (typeof window !== "undefined") window.dispatchEvent(new Event("dhun:playback-blocked"));
   }, []);
 
@@ -1069,6 +1062,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // Android's MediaPlayer handles MP4/AAC range-seeking most reliably.
   const takeoverUrlCacheRef = useRef<Map<string, string>>(new Map());
   const takeoverPrefetchingRef = useRef<Set<string>>(new Set());
+  /** ids whose takeover cache entry is already the AAC lane (island-safe) —
+   *  the AAC re-resolve runs once per track, never again on a pause/resume
+   *  re-prepare of the same song */
+  const takeoverAacRef = useRef<Set<string>>(new Set());
 
   /**
    * Re-push the APK card payload from CURRENT truth: the track-change effect
@@ -1112,7 +1109,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const prefetchTakeoverUrls = useCallback((tracks: (Track | null | undefined)[]) => {
+  const prefetchTakeoverUrls = useCallback((tracks: (Track | null | undefined)[], forceAac = false) => {
     if (!IS_NATIVE) return;
     // THE GATE HAMMER (batch27): each prefetch runs the full 3-client /player
     // chain — ×3 tracks per song tap. While the bot-gate is active that is a
@@ -1121,12 +1118,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // continue) and refills the moment the gate lifts.
     if (isGateLikely()) return;
     for (const t of tracks) {
-      if (!t?.id || takeoverUrlCacheRef.current.has(t.id) || takeoverPrefetchingRef.current.has(t.id)) continue;
+      if (!t?.id || takeoverPrefetchingRef.current.has(t.id)) continue;
+      // forceAac (the CURRENT track): re-resolve its AAC lane even though the
+      // opus playback URL is already cached — the entry is then OVERWRITTEN
+      // with the MediaPlayer-friendly AAC url the close-the-app takeover
+      // streams (the WebView itself keeps its opus URL). Others: fetch once.
+      if (takeoverAacRef.current.has(t.id)) continue;
+      if (!forceAac && takeoverUrlCacheRef.current.has(t.id)) continue;
       takeoverPrefetchingRef.current.add(t.id);
       void (async () => {
         try {
           const r = await resolveNativeAudio(t.id, t.title, t.artist, t.duration, "aac");
           if (r?.url) {
+            takeoverAacRef.current.add(t.id);
             takeoverUrlCacheRef.current.set(t.id, r.url);
             pushNativeCard(); // the service's queue gains this track's URL
           }
@@ -1147,7 +1151,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // the song the user last heard STAYS on screen exactly where they left it
       const restored = opts?.restored ?? false;
       lastLoadAtRef.current = Date.now(); // rescues consult this — no double-loads
-      recordTrackTitle(track.title); // flight recorder: which song the chain is working on
       stopSim();
       setEngineBoth("direct");
       setProgressExact(0);
@@ -1398,7 +1401,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           // else goes STRAIGHT to the embed engine instead of staring at the spinner.
           if (IS_NATIVE && isGateLikely()) {
             settled = true;
-            recordProblem("YouTube's bot wall is active — playing through YouTube's own embedded player");
             return flipToEmbed();
           }
           if (!IS_NATIVE) {
@@ -1439,17 +1441,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               lastGateNoticeAtRef.current = Date.now();
               window.dispatchEvent(new Event("dhun:stream-gated"));
             }
-            recordProblem(
-              isGateLikely()
-                ? "YouTube's bot wall refused stream URLs — playing through YouTube's own embedded player"
-                : "Stream resolve returned nothing usable — playing through YouTube's own embedded player"
-            );
             return flipToEmbed();
           }
           // takeover cache: the resolved URL this device minted is what the native
           // service must remember for the close-the-app takeover (dynamic island)
           takeoverUrlCacheRef.current.set(track.id, stream.url);
-          prefetchTakeoverUrls([track, queueRef.current[queueIndexRef.current + 1], queueRef.current[queueIndexRef.current + 2]]);
+          // ISLAND RELIABILITY (batch31): the WebView's playback lane is OPUS
+          // (WebM), but Android's MediaPlayer handles MP4/AAC range-seeking far
+          // more reliably — so the CURRENT track is additionally re-resolved on
+          // the AAC lane and its cache entry is overwritten with that URL for
+          // the takeover (the WebView keeps streaming the opus URL it armed).
+          // The queue's next tracks are prefetched AAC as before.
+          prefetchTakeoverUrls([track], true);
+          prefetchTakeoverUrls([queueRef.current[queueIndexRef.current + 1], queueRef.current[queueIndexRef.current + 2]]);
           // re-push the card payload NOW that this track's takeover URL exists
           // (the track-change push fired BEFORE the resolve — see pushNativeCard)
           pushNativeCard();

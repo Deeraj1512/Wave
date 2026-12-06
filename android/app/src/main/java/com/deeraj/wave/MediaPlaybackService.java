@@ -589,7 +589,13 @@ public class MediaPlaybackService extends Service {
                 // THE seek-bar enabler: Android renders the card's bar only when
                 // the metadata carries a duration AND the state supports seek
                 if (durationMs > 0) mb.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs);
-                if (art != null) mb.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art);
+                if (art != null) {
+                    mb.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art);
+                    // OEM islands (Vivo/iQOO Horizon Island, OnePlus Fluid Cloud,
+                    // Xiaomi's media capsule, ...) read either bitmap key — carry
+                    // both so the artwork never blanks in the island UI.
+                    mb.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, art);
+                }
                 session.setMetadata(mb.build());
             } catch (Exception ignored) {
                 // a grumpy session must never take the service down
