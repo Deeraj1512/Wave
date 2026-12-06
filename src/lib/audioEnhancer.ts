@@ -26,6 +26,9 @@ const EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const EQ_KEY = "wave.eq.v1";
 const PRESET_KEY = "wave.eq.preset.v1";
 const NORM_KEY = "wave.norm.v1";
+const EQ_ON_KEY = "wave.eq.on.v1";
+const BALANCE_KEY = "wave.balance.v1"; // "-1" (full left) … "1" (full right)
+const CENTER_KEY = "wave.center.v1";  // "1" = dual-speaker centering on
 
 export type EqPreset =
   | "Flat"
@@ -72,6 +75,9 @@ export function enhancerVersion(): number {
 let eqGains: EqGains = readEq();
 let eqPreset: EqPreset = readPreset();
 let normalizeOn = readNorm();
+let eqEnabled = readEqOn();
+let balance = readBalance(); // -1 … +1 (0 = centered)
+let centerOn = readCenter();
 /** applied loudness gain as a factor (≤1); 1 = no normalization data yet */
 let normFactor = 1;
 /** last stream truth for the quality readout (What am I listening to) */
@@ -121,6 +127,35 @@ function readNorm(): boolean {
   return true;
 }
 
+function readEqOn(): boolean {
+  try {
+    const v = localStorage.getItem(EQ_ON_KEY);
+    if (v === "0") return false;
+  } catch {
+    /* default on */
+  }
+  return true;
+}
+
+function readBalance(): number {
+  try {
+    const v = Number(localStorage.getItem(BALANCE_KEY));
+    if (Number.isFinite(v)) return Math.max(-1, Math.min(1, v));
+  } catch {
+    /* default centered */
+  }
+  return 0;
+}
+
+function readCenter(): boolean {
+  try {
+    return localStorage.getItem(CENTER_KEY) === "1";
+  } catch {
+    /* default off */
+  }
+  return false;
+}
+
 // ── the graph ────────────────────────────────────────────────────────────────
 
 interface Graph {
@@ -128,6 +163,13 @@ interface Graph {
   filters: BiquadFilterNode[];
   normGain: GainNode;
   fadeGain: GainNode;
+  // stereo stage (dual-speaker centering + L/R balance)
+  balL: GainNode;
+  balR: GainNode;
+  cfL: GainNode; // left → right crossfeed wet
+  cfR: GainNode; // right → left crossfeed wet
+  monoL: GainNode; // summed low band → left
+  monoR: GainNode; // summed low band → right
 }
 
 const graphs = new WeakMap<HTMLAudioElement, Graph>();
@@ -147,21 +189,75 @@ function buildGraph(el: HTMLAudioElement): Graph | null {
       b.type = i === 0 ? "lowshelf" : i === EQ_BANDS.length - 1 ? "highshelf" : "peaking";
       b.frequency.value = f;
       b.Q.value = 1.1;
-      b.gain.value = eqGains[i] ?? 0;
+      b.gain.value = eqEnabled ? eqGains[i] ?? 0 : 0;
       return b;
     });
     const normGain = ctx.createGain();
     normGain.gain.value = normalizeOn ? normFactor : 1;
     const fadeGain = ctx.createGain();
     fadeGain.gain.value = 1;
-    // series chain: src → f0 → … → f9 → norm → fade → destination
+    // series chain: src → f0 → … → f9 → norm → stereo stage → fade → destination
     let node: AudioNode = src;
     for (const f of filters) {
       node.connect(f);
       node = f;
     }
     node.connect(normGain);
-    normGain.connect(fadeGain);
+
+    // ── stereo stage ────────────────────────────────────────────────────────
+    // Phones fire their loud speaker from the BOTTOM edge and the quiet one
+    // (earpiece) from the top, so full-width stereo masters lean to one end of
+    // the phone. YouTube Music/Spotify sit the voice in the MIDDLE of the
+    // device. Three tools recreate that, all live-adjustable:
+    //   balance  — per-channel dry gain (the user's L/R tilt)
+    //   crossfeed— a ~0.27 ms opposite-channel feed (the psychoacoustic window
+    //              that pulls hard-panned content to the phantom center)
+    //   bass mono— the <140 Hz band summed to both speakers (small phone
+    //              drivers rattle on out-of-phase bass; mono lows double the
+    //              perceived punch and stop the lean)
+    const splitter = ctx.createChannelSplitter(2);
+    const merge = ctx.createChannelMerger(2);
+    const balL = ctx.createGain();
+    const balR = ctx.createGain();
+    const cfL = ctx.createGain();
+    const cfR = ctx.createGain();
+    const monoL = ctx.createGain();
+    const monoR = ctx.createGain();
+    cfL.gain.value = 0;
+    cfR.gain.value = 0;
+    monoL.gain.value = 0;
+    monoR.gain.value = 0;
+    const dL = ctx.createDelay(0.002);
+    dL.delayTime.value = 0.00027;
+    const dR = ctx.createDelay(0.002);
+    dR.delayTime.value = 0.00027;
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 140;
+    lp.Q.value = 0.7;
+
+    normGain.connect(splitter);
+    // dry paths with per-channel balance
+    splitter.connect(balL, 0);
+    balL.connect(merge, 0, 0);
+    splitter.connect(balR, 1);
+    balR.connect(merge, 1, 1);
+    // crossfeed: each side's delayed copy bleeds into the other
+    splitter.connect(dL, 0);
+    dL.connect(cfL);
+    cfL.connect(merge, 0, 1);
+    splitter.connect(dR, 1);
+    dR.connect(cfR);
+    cfR.connect(merge, 0, 0);
+    // bass mono: summed low band to both channels
+    splitter.connect(lp, 0);
+    splitter.connect(lp, 1);
+    lp.connect(monoL);
+    monoL.connect(merge, 0, 0);
+    lp.connect(monoR);
+    monoR.connect(merge, 0, 1);
+
+    merge.connect(fadeGain);
     fadeGain.connect(ctx.destination);
     // a suspended context silences everything — resume it the moment the
     // element wants to play (autoplay policies suspend fresh contexts)
@@ -175,7 +271,9 @@ function buildGraph(el: HTMLAudioElement): Graph | null {
     });
     void ctx.resume().catch(() => {});
     graphLive = ctx.state === "running";
-    return { ctx, filters, normGain, fadeGain };
+    const g: Graph = { ctx, filters, normGain, fadeGain, balL, balR, cfL, cfR, monoL, monoR };
+    applyStereoToGraph(g);
+    return g;
   } catch {
     return null;
   }
@@ -209,12 +307,38 @@ export function isEnhancerLive(): boolean {
 function applyEqToGraph(g: Graph | null) {
   if (!g) return;
   g.filters.forEach((f, i) => {
+    const db = eqEnabled ? eqGains[i] ?? 0 : 0; // the switch bypasses without erasing the curve
     try {
-      f.gain.setTargetAtTime(eqGains[i] ?? 0, g.ctx.currentTime, 0.03);
+      f.gain.setTargetAtTime(db, g.ctx.currentTime, 0.03);
     } catch {
-      f.gain.value = eqGains[i] ?? 0;
+      f.gain.value = db;
     }
   });
+}
+
+/** Push the current balance + centering state into a graph (live-adjustable). */
+function applyStereoToGraph(g: Graph | null) {
+  if (!g) return;
+  const t = g.ctx.currentTime;
+  // with centering on, the dry path yields a little so the summed image (dry +
+  // crossfeed + bass-mono) never clips — worst case ≈1.15 on mids, ≈1.45 on
+  // the low band, and loudness normalization already attenuated loud masters
+  const dry = centerOn ? 0.78 : 1;
+  const cf = centerOn ? 0.28 : 0;
+  const mg = centerOn ? 0.3 : 0;
+  const set = (p: AudioParam, v: number) => {
+    try {
+      p.setTargetAtTime(v, t, 0.05);
+    } catch {
+      p.value = v;
+    }
+  };
+  set(g.balL.gain, balance > 0 ? dry * (1 - balance * 0.9) : dry);
+  set(g.balR.gain, balance < 0 ? dry * (1 + balance * 0.9) : dry);
+  set(g.cfL.gain, cf);
+  set(g.cfR.gain, cf);
+  set(g.monoL.gain, mg);
+  set(g.monoR.gain, mg);
 }
 
 export function setEqBand(i: number, db: number): void {
@@ -239,6 +363,54 @@ export function setEqPreset(name: EqPreset): void {
 
 export function getEqState(): { gains: EqGains; preset: EqPreset } {
   return { gains: [...eqGains], preset: eqPreset };
+}
+
+// ── equalizer on/off (the Settings switch; bypass keeps the saved curve) ────
+
+export function getEqEnabled(): boolean {
+  return eqEnabled;
+}
+
+export function setEqEnabled(on: boolean): void {
+  eqEnabled = on;
+  try {
+    localStorage.setItem(EQ_ON_KEY, on ? "1" : "0");
+  } catch {
+    /* private mode */
+  }
+  applyEqToGraph(currentGraph());
+  bump();
+}
+
+// ── stereo stage controls (dual-speaker centering + balance) ────────────────
+
+export function getStereoState(): { balance: number; center: boolean } {
+  return { balance, center: centerOn };
+}
+
+/** L/R tilt, -1 (full left) … +1 (full right). Tiny values snap to center. */
+export function setBalance(v: number): void {
+  const c = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+  balance = Math.abs(c) < 0.05 ? 0 : c;
+  try {
+    localStorage.setItem(BALANCE_KEY, String(balance));
+  } catch {
+    /* private mode */
+  }
+  applyStereoToGraph(currentGraph());
+  bump();
+}
+
+/** Dual-speaker centering (crossfeed + bass mono) — the YT-Music-style mid-of-the-phone image. */
+export function setCenter(on: boolean): void {
+  centerOn = on;
+  try {
+    localStorage.setItem(CENTER_KEY, on ? "1" : "0");
+  } catch {
+    /* private mode */
+  }
+  applyStereoToGraph(currentGraph());
+  bump();
 }
 
 // element registered by the player (the graph is per-element)

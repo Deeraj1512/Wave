@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import androidx.core.app.ActivityCompat;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -98,6 +99,22 @@ public class WaveAudioPlugin extends Plugin {
         Integer repeat = call.getInt("repeat");
         if (repeat != null && repeat >= 0 && repeat <= 2) {
             i.putExtra(MediaPlaybackService.EXTRA_REPEAT, repeat);
+        }
+        // TAKEOVER PAYLOAD — the current track's absolute AAC stream URL and the
+        // upcoming queue. The service remembers them while the WebView owns
+        // playback; if the app is closed from recents while audible, the service
+        // starts its own player from this URL at the current second so music and
+        // the media card keep going (the "dynamic island" continuity).
+        String streamUrl = orEmpty(call.getString("streamUrl"));
+        if (!streamUrl.isEmpty()) {
+            i.putExtra(MediaPlaybackService.EXTRA_STREAM_URL, streamUrl);
+        }
+        JSArray queue = call.getArray("queue");
+        if (queue != null && queue.length() > 0) {
+            try {
+                i.putExtra(MediaPlaybackService.EXTRA_QUEUE, queue.toString());
+            } catch (Exception ignored) {
+            }
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

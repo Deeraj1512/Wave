@@ -12,7 +12,9 @@ import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -28,10 +30,14 @@ import android.webkit.WebView;
 import androidx.core.app.NotificationCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -98,6 +104,12 @@ public class MediaPlaybackService extends Service {
     static final String EXTRA_POSITION = "position";
     static final String EXTRA_SHUFFLE = "shuffle";
     static final String EXTRA_REPEAT = "repeat";
+    /** TAKEOVER: absolute stream URL of the CURRENT track (AAC lane). Remembered
+     *  on every UPDATE; consumed the moment the app is closed while audible. */
+    static final String EXTRA_STREAM_URL = "streamUrl";
+    /** TAKEOVER: JSON array of UPCOMING tracks (title/artist/album/cover/
+     *  duration/url) — lets the native player auto-advance after the app closed. */
+    static final String EXTRA_QUEUE = "queue";
 
     /** The live WebView (set by MainActivity) — transport actions are evaluated into the web player. */
     private static WeakReference<WebView> webViewRef = new WeakReference<>(null);
@@ -189,6 +201,72 @@ public class MediaPlaybackService extends Service {
     private long positionMs = 0;
     private float speedAtSet = 0f;
     private long setAtElapsed = 0L;
+
+    // ── native takeover ("close the app, the music keeps playing") ────────────
+    // The WebView is the audio source while Wave is open — but the activity and
+    // its WebView are DESTROYED when the user closes the app from recents, and
+    // with them the sound. stopWithTask=false in the manifest hands this service
+    // onTaskRemoved() instead of a death sentence: if music is audible, the
+    // service starts its OWN MediaPlayer from the remembered stream URL at the
+    // current second. Music and the media card — the system media player that
+    // powers the lock screen / Quick Settings / OEM media pills — keep going and
+    // auto-advance through the remembered queue, exactly like YouTube Music.
+    // Reopening Wave hands audio back to the WebView (an audible UPDATE stops
+    // the native player; getNativeState made the app adopt the playing state).
+
+    /** One upcoming track for the native player (parsed from the queue JSON). */
+    private static final class NativeTrack {
+        final String title;
+        final String artist;
+        final String album;
+        final String cover;
+        final long durationMs;
+        final String url;
+
+        NativeTrack(String title, String artist, String album, String cover, long durationMs, String url) {
+            this.title = title;
+            this.artist = artist;
+            this.album = album;
+            this.cover = cover;
+            this.durationMs = durationMs;
+            this.url = url;
+        }
+    }
+
+    /** The WebView's own player while it is alive; the takeover player once it is not. */
+    private MediaPlayer takeover;
+    /** True once the native player is the audio source (post app-close). */
+    private boolean takeoverActive = false;
+    /** Absolute AAC URL of the CURRENT track — refreshed on every UPDATE. */
+    private String takeoverUrl = "";
+    /** Upcoming tracks (starting with the NEXT one) for auto-advance. */
+    private final ArrayList<NativeTrack> upcoming = new ArrayList<>();
+    /** ~0.5 s ticker: feeds the card's seek bar from the native player. */
+    private Runnable takeoverTick;
+    /** Audio focus for the NATIVE player only (the WebView path must NOT
+     *  request focus — see the note above the noisy receiver). */
+    private boolean focusHeld = false;
+    private final AudioManager.OnAudioFocusChangeListener focusListener = new AudioManager.OnAudioFocusChangeListener() {
+        @Override
+        public void onAudioFocusChange(int change) {
+            if (!takeoverActive || takeover == null) return;
+            if (change == AudioManager.AUDIOFOCUS_LOSS
+                    || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                // a call / another player took over — pause like a real player
+                dispatchTakeover("pause", Double.NaN);
+            } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                try {
+                    takeover.setVolume(0.25f, 0.25f);
+                } catch (Exception ignored) {
+                }
+            } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                try {
+                    takeover.setVolume(1f, 1f);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    };
 
     /** The bar's true position right now: the anchored position advanced by the
      *  elapsed playing time (clamped to the track), frozen when paused. */
@@ -351,6 +429,36 @@ public class MediaPlaybackService extends Service {
         } else if (ACTION_LOOP.equals(action)) {
             dispatch("repeat");
         } else if (ACTION_UPDATE.equals(action)) {
+            // TAKEOVER PAYLOAD arrives on every update — remember the freshest
+            // stream URL + queue BEFORE anything else, so a close-while-audible
+            // always has the newest truth to continue from.
+            rememberTakeoverPayload(
+                    intent.getStringExtra(EXTRA_STREAM_URL),
+                    intent.getStringExtra(EXTRA_QUEUE));
+
+            if (takeoverActive) {
+                boolean webPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false);
+                // satisfy the startForegroundService contract before any return
+                Notification nEcho = buildNotification();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, nEcho,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(NOTIFICATION_ID, nEcho);
+                }
+                if (webPlaying) {
+                    // THE WEBVIEW IS BACK AND AUDIBLE — it owns the audio again:
+                    // release the native player, fall through to the normal card
+                    // sync below (getNativeState already made the app adopt the
+                    // playing state, so this handoff is seamless).
+                    stopTakeover();
+                } else {
+                    // a paused echo from a reopening/dying page must NOT kill the
+                    // takeover music — drop this update entirely
+                    return START_NOT_STICKY;
+                }
+            }
+
             // ANY update push from the WebView proves the page is alive and its
             // player is acting (even a paused echo) — the rescue ladder must not
             // reload a responsive WebView just because the user paused in-app.
@@ -535,6 +643,12 @@ public class MediaPlaybackService extends Service {
 
     /** dispatch with an optional numeric argument (the card's seek target, seconds). */
     private void dispatch(String action, double posSec) {
+        // After the app was closed, the NATIVE player is the audio source — card
+        // buttons drive it directly instead of evaluating into a dead WebView.
+        if (takeoverActive) {
+            dispatchTakeover(action, posSec);
+            return;
+        }
         WebView wv = webViewRef.get();
         if (wv == null) {
             // THE WEBVIEW IS GONE (activity torn down, app swiped from recents)
@@ -655,6 +769,310 @@ public class MediaPlaybackService extends Service {
         }
     }
 
+    // ── native takeover: close the app, the music keeps playing ────────────────
+
+    /** Remember the freshest takeover payload (current URL + upcoming queue).
+     *  Runs on EVERY UPDATE from the WebView — when the app is closed a moment
+     *  later, playback continues from exactly this truth. */
+    private void rememberTakeoverPayload(String url, String queueJson) {
+        if (url != null && !url.trim().isEmpty()) takeoverUrl = url.trim();
+        if (queueJson == null || queueJson.isEmpty()) return;
+        try {
+            JSONArray arr = new JSONArray(queueJson);
+            ArrayList<NativeTrack> list = new ArrayList<>();
+            for (int k = 0; k < arr.length() && k < 25; k++) {
+                JSONObject o = arr.optJSONObject(k);
+                if (o == null) continue;
+                String u = o.optString("url", "");
+                if (u.isEmpty()) continue;
+                list.add(new NativeTrack(
+                        o.optString("title", "Wave"),
+                        o.optString("artist", ""),
+                        o.optString("album", ""),
+                        o.optString("cover", ""),
+                        (long) (o.optDouble("duration", 0) * 1000.0),
+                        u));
+            }
+            upcoming.clear();
+            upcoming.addAll(list);
+        } catch (Exception ignored) {
+            // malformed JSON — keep the previously remembered queue
+        }
+    }
+
+    /** Take audio over from the (now dead) WebView: stream `url` from `fromSec`.
+     *  Stops the service itself when it cannot arm (no URL / data source error) —
+     *  that is the old close-kills-music behavior, which remains the fallback. */
+    private void startTakeover(String url, double fromSec) {
+        if (url == null || url.trim().isEmpty()) {
+            stopTakeover();
+            stopSelf();
+            return;
+        }
+        stopTakeoverPlayer();
+        requestTakeoverFocus();
+        try {
+            MediaPlayer mp = new MediaPlayer();
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build());
+            mp.setDataSource(url.trim());
+            mp.setOnPreparedListener(m -> {
+                if (fromSec > 0.5) {
+                    try {
+                        m.seekTo((int) (fromSec * 1000));
+                    } catch (Exception ignored) {
+                    }
+                }
+                try {
+                    m.start();
+                } catch (Exception ignored) {
+                }
+                takeoverActive = true;
+                playing = true;
+                playingNow = true;
+                positionMs = (long) Math.max(0, fromSec * 1000);
+                speedAtSet = 1f;
+                setAtElapsed = SystemClock.elapsedRealtime();
+                cancelPlayRescue();
+                applySessionState();
+                refreshNotification();
+                startTakeoverTick();
+            });
+            mp.setOnCompletionListener(m -> {
+                if (!takeoverActive) return;
+                if (repeat == 2) {
+                    // loop-one: restart the same song
+                    try {
+                        m.seekTo(0);
+                        m.start();
+                        positionMs = 0;
+                        speedAtSet = 1f;
+                        setAtElapsed = SystemClock.elapsedRealtime();
+                        applySessionState();
+                    } catch (Exception ignored) {
+                    }
+                    return;
+                }
+                advanceTakeover();
+            });
+            mp.setOnErrorListener((m, what, extra) -> {
+                // a dead stream: skip to the next queued song, or end if none
+                if (takeoverActive && !upcoming.isEmpty()) {
+                    advanceTakeover();
+                } else {
+                    stopTakeover();
+                    stopSelf();
+                }
+                return true;
+            });
+            mp.prepareAsync();
+            takeover = mp;
+        } catch (Exception e) {
+            // data source refused — nothing audible left to guard
+            stopTakeover();
+            stopSelf();
+        }
+    }
+
+    /** Next song on the native player (card ⏭ / song completed / stream error). */
+    private void advanceTakeover() {
+        NativeTrack t = upcoming.isEmpty() ? null : upcoming.remove(0);
+        if (t == null) {
+            // queue exhausted — end cleanly, like the web player does
+            stopTakeover();
+            stopSelf();
+            return;
+        }
+        title = t.title;
+        artist = t.artist;
+        album = t.album;
+        coverUrl = t.cover;
+        durationMs = t.durationMs;
+        positionMs = 0;
+        art = null;
+        loadedArtUrl = "";
+        takeoverUrl = t.url;
+        applySessionState(); // card flips to the new song's text immediately
+        refreshNotification();
+        startTakeover(t.url, 0);
+    }
+
+    /** Card/earbud transport while the NATIVE player owns the audio. */
+    private void dispatchTakeover(String action, double posSec) {
+        MediaPlayer mp = takeover;
+        if (mp == null) {
+            stopTakeover();
+            return;
+        }
+        try {
+            if ("play".equals(action)) {
+                if (!mp.isPlaying()) mp.start();
+                playing = true;
+                playingNow = true;
+                speedAtSet = 1f;
+                setAtElapsed = SystemClock.elapsedRealtime();
+                try {
+                    mp.setVolume(1f, 1f); // undo a focus-duck
+                } catch (Exception ignored) {
+                }
+                refreshNotification();
+            } else if ("pause".equals(action)) {
+                try {
+                    positionMs = Math.max(0, mp.getCurrentPosition());
+                } catch (Exception ignored) {
+                }
+                if (mp.isPlaying()) mp.pause();
+                playing = false;
+                playingNow = false;
+                speedAtSet = 0f;
+                refreshNotification();
+            } else if ("next".equals(action)) {
+                advanceTakeover();
+            } else if ("prev".equals(action)) {
+                int cur = 0;
+                try {
+                    cur = mp.getCurrentPosition();
+                } catch (Exception ignored) {
+                }
+                if (cur > 3000) {
+                    // universal behavior: first ⏮ restarts the song
+                    mp.seekTo(0);
+                    positionMs = 0;
+                    speedAtSet = mp.isPlaying() ? 1f : 0f;
+                    setAtElapsed = SystemClock.elapsedRealtime();
+                    applySessionState();
+                } else if (!upcoming.isEmpty()) {
+                    advanceTakeover();
+                } else {
+                    mp.seekTo(0);
+                    positionMs = 0;
+                    applySessionState();
+                }
+            } else if ("seek".equals(action) && !Double.isNaN(posSec)) {
+                int target = (int) Math.max(0, posSec * 1000);
+                mp.seekTo(target);
+                positionMs = target;
+                speedAtSet = mp.isPlaying() ? 1f : 0f;
+                setAtElapsed = SystemClock.elapsedRealtime();
+                applySessionState();
+            } else if ("shuffle".equals(action)) {
+                shuffle = !shuffle;
+                applySessionState();
+                refreshNotification();
+            } else if ("repeat".equals(action)) {
+                repeat = (repeat + 1) % 3;
+                applySessionState();
+                refreshNotification();
+            }
+        } catch (Exception ignored) {
+            // a dead native player must never take the service down
+        }
+    }
+
+    /** Feed the card's seek bar from the native player every ~0.5 s. */
+    private void startTakeoverTick() {
+        stopTakeoverTick();
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                if (!takeoverActive || takeover == null) return;
+                try {
+                    if (takeover.isPlaying()) {
+                        positionMs = Math.max(0, takeover.getCurrentPosition());
+                        speedAtSet = 1f;
+                        setAtElapsed = SystemClock.elapsedRealtime();
+                        applySessionState();
+                    }
+                } catch (Exception ignored) {
+                }
+                main.postDelayed(this, 500);
+            }
+        };
+        takeoverTick = r;
+        main.postDelayed(r, 500);
+    }
+
+    private void stopTakeoverTick() {
+        if (takeoverTick != null) {
+            main.removeCallbacks(takeoverTick);
+            takeoverTick = null;
+        }
+    }
+
+    /** Release the native player (keep card + session). */
+    private void stopTakeoverPlayer() {
+        stopTakeoverTick();
+        if (takeover != null) {
+            try {
+                takeover.stop();
+            } catch (Exception ignored) {
+            }
+            try {
+                takeover.release();
+            } catch (Exception ignored) {
+            }
+            takeover = null;
+        }
+    }
+
+    /** End the takeover completely (player + focus). The card stays whatever it is. */
+    private void stopTakeover() {
+        takeoverActive = false;
+        stopTakeoverPlayer();
+        abandonTakeoverFocus();
+    }
+
+    private void requestTakeoverFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                focusHeld = am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonTakeoverFocus() {
+        if (!focusHeld) return;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) am.abandonAudioFocus(focusListener);
+        } catch (Exception ignored) {
+        }
+        focusHeld = false;
+    }
+
+    /** Re-post the notification card (title/state changed on the native player). */
+    private void refreshNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null && running) {
+            try {
+                nm.notify(NOTIFICATION_ID, buildNotification());
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** THE APP WAS CLOSED from recents (or the task removed otherwise). Called
+     *  only because the manifest says stopWithTask=false. If music is audible,
+     *  the native player continues from the current second — the sound and the
+     *  media card (lock screen / Quick Settings / OEM media pills — the Android
+     *  equivalent of the "dynamic island") never miss a beat, and the queue
+     *  auto-advances. When nothing is audible there is nothing to carry. */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (playingNow && !takeoverActive) {
+            // startTakeover stops the service itself when it cannot arm
+            startTakeover(takeoverUrl, extrapolatedPositionMs() / 1000.0);
+        } else if (!takeoverActive) {
+            stopSelf();
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
     /** Bring the (destroyed) activity back so the WebView player exists again.
      *  Runs from the foreground service — NEW_TASK is required outside an
      *  activity context; SINGLE_TOP/RESET_TASK_IF_NEEDED reuse the existing
@@ -683,6 +1101,7 @@ public class MediaPlaybackService extends Service {
         dismissed = true;   // first — drops the paused echo the pause below triggers
         playing = false;
         playingNow = false;
+        stopTakeover();     // if the native player was carrying the music, end it too
         dispatch("pause");  // stop the audio element (no-op if already paused)
         stopSelf();         // onDestroy releases session, wake lock, receiver
     }
@@ -745,6 +1164,7 @@ public class MediaPlaybackService extends Service {
         running = false;
         playingNow = false;
         cancelPlayRescue();
+        stopTakeover();     // release the native player + its audio focus, if any
         if (noisyRegistered) {
             try {
                 unregisterReceiver(noisyReceiver);

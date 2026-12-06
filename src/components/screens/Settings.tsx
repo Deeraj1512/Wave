@@ -1,39 +1,95 @@
 "use client";
 
 /**
- * Settings (batch24) — the app's own settings page, reached from the gear in
- * the top bar (next to the Wave wordmark). Three options, exactly the ones the
- * user asked for — stream quality, loudness, equalizer:
+ * Settings (batch25) — REBUILT from the ground up because batch24's page was
+ * broken on-device:
  *
- *   STREAM QUALITY    — tap flips High ↔ Data saver (the same lane the HQ chip
- *                        in the player toggles; one store, two entry points).
- *   NORMALIZE LOUDNESS— on/off: every song sits at one perceived volume using
- *                        YouTube's own measured loudness for the track.
- *   EQUALIZER         — tap expands the 10-band EQ (presets + sliders) inline.
+ *  THE ROOT-CAUSE BUG: the enhancer store was subscribed with a constant
+ *  snapshot (useSyncExternalStore(subscribeEnhancer, () => 0, () => 0)), so
+ *  React NEVER re-rendered this page when loudness/EQ changed. Every control
+ *  was a controlled input reading frozen state — toggles didn't move, EQ
+ *  sliders snapped back, and the next render triggered by ANY other control
+ *  revealed the stale truth all at once (the "toggling one thing toggles
+ *  another" the user saw). Now the page subscribes to the store VERSION and
+ *  every control reads fresh state on every render — each switch flips only
+ *  itself, instantly.
  *
- * The old in-player "Sound" panel's stream-readout ("What you're hearing") is
- * GONE on the user's directive — no diagnostics tab anywhere; the player chip
- * toggles quality directly instead.
+ *  THE THREE OPTIONS, each on its own switch:
+ *    STREAM QUALITY   High ↔ Data saver (same store the HQ chip cycles)
+ *    NORMAL LOUDNESS  on/off — one perceived volume for every song
+ *    EQUALIZER        on/off — the switch bypasses the 10 bands WITHOUT
+ *                     erasing your curve; tapping the row opens the sliders
  *
- * Everything here is on-device (Web Audio + localStorage) — no account, no
- * server, works in the APK exactly as on web.
+ *  SPEAKERS (the dual-speaker ask): most phones fire the loud speaker from the
+ *  bottom edge and the quiet earpiece from the top, so music leans to one end.
+ *    CENTER THE SOUND — crossfeed + bass-mono pulls the image to the middle of
+ *                       the phone (the YT Music/Spotify feel)
+ *    SPEAKER BALANCE  — a L↔R tilt slider for fine-tuning per device
+ *
+ *  Toggle styling: iOS-style switch, Wave orange (#ff6b4a — the app's accent)
+ *  when ON, quiet neutral when OFF, white knob with a real shadow. The old
+ *  white-on-white "pill" is gone.
  */
 
-import { useState, useSyncExternalStore } from "react";
-import { ArrowLeft, AudioLines, ChevronDown, Gauge, Volume2 } from "lucide-react";
+import { useRef, useState, useSyncExternalStore } from "react";
+import { ArrowLeft, AudioLines, ChevronDown, Gauge, Speaker, Volume2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getPreferredQuality, setPreferredQuality, subscribeQuality, type PreferredQuality } from "@/lib/yt/resolve";
 import {
   EQ_FREQUENCY_LABELS,
   EQ_PRESET_NAMES,
+  enhancerVersion,
+  getEqEnabled,
   getEqState,
   getNormalizeState,
+  getStereoState,
+  setBalance,
+  setCenter,
   setEqBand,
+  setEqEnabled,
   setEqPreset,
   setNormalize,
   subscribeEnhancer,
   type EqPreset,
 } from "@/lib/audioEnhancer";
+
+/** The one accent every ON switch uses — Wave's orange, clearly visible on #212121. */
+const SWITCH_ON = "#ff6b4a";
+
+function Toggle({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        onChange(!checked);
+      }}
+      className={cn(
+        "relative inline-flex h-[26px] w-[46px] shrink-0 items-center rounded-full transition-colors duration-200",
+        checked ? "shadow-inner" : "bg-white/20"
+      )}
+      style={checked ? { backgroundColor: SWITCH_ON } : undefined}
+    >
+      <span
+        className={cn(
+          "absolute h-[20px] w-[20px] rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.45)] transition-all duration-200",
+          checked ? "left-[23px]" : "left-[3px]"
+        )}
+      />
+    </button>
+  );
+}
 
 function SettingsRow({
   icon,
@@ -51,12 +107,24 @@ function SettingsRow({
   expanded?: boolean;
 }) {
   return (
-    <button
+    <div
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
       onClick={onClick}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
       aria-expanded={expanded}
       className={cn(
         "flex w-full items-center gap-3.5 rounded-2xl border border-border bg-surface-2 px-4 py-3.5 text-left transition",
-        onClick && "hover:bg-surface-3"
+        onClick && "cursor-pointer hover:bg-surface-3"
       )}
     >
       <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-surface-3 text-foreground/85">
@@ -64,28 +132,125 @@ function SettingsRow({
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-bold text-foreground">{title}</span>
-        {subtitle && <span className="block truncate text-xs text-muted-foreground">{subtitle}</span>}
+        {subtitle && <span className="mt-0.5 block text-xs leading-snug text-muted-foreground">{subtitle}</span>}
       </span>
       {trailing}
-    </button>
+    </div>
+  );
+}
+
+/** Section label above the cards. */
+function SectionLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="px-1.5 pb-1 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">{children}</p>
+  );
+}
+
+/**
+ * The 10-band vertical slider — drawn by hand with pointer events, so it
+ * works on EVERY Android WebView (the old vertical <input type="range">
+ * relied on writing-mode support and a 24 px touch target; on-device it
+ * didn't respond and appeared to "snap back"). The whole column is the touch
+ * target, the fill rises from the 0 dB center line, the value shows on top.
+ */
+function EqSlider({ value, onChange, label, disabled }: { value: number; onChange: (db: number) => void; label: string; disabled?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const PAD = 12; // thumb radius allowance at the ends
+
+  const setFromY = (clientY: number) => {
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const usable = Math.max(1, r.height - 2 * PAD);
+    const frac = 1 - Math.min(1, Math.max(0, (clientY - r.top - PAD) / usable));
+    onChange(Math.round((frac * 24 - 12) * 2) / 2);
+  };
+
+  // geometry: value -12…+12 → percentage offsets from the center
+  const pct = ((value + 12) / 24) * 100; // 0 (bottom) … 100 (top)
+  const center = 50;
+  const fillFrom = Math.min(center, pct);
+  const fillHeight = Math.abs(center - pct);
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col items-center gap-1.5">
+      <span className={cn("text-[10px] font-bold tabular-nums", disabled ? "text-muted-foreground/50" : "text-[#ff6b4a]")}>
+        {value > 0 ? `+${value}` : String(value)}
+      </span>
+      <div
+        ref={ref}
+        aria-label={`EQ band ${label} Hz`}
+        aria-valuenow={value}
+        aria-valuemin={-12}
+        aria-valuemax={12}
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        onKeyDown={
+          disabled
+            ? undefined
+            : (e) => {
+                if (e.key === "ArrowUp") onChange(Math.min(12, value + 1));
+                if (e.key === "ArrowDown") onChange(Math.max(-12, value - 1));
+              }
+        }
+        onPointerDown={(e) => {
+          if (disabled) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          setDragging(true);
+          setFromY(e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (dragging) setFromY(e.clientY);
+        }}
+        onPointerUp={() => setDragging(false)}
+        onPointerCancel={() => setDragging(false)}
+        className={cn(
+          "relative h-36 w-full max-w-[38px] touch-none rounded-full bg-white/10",
+          disabled ? "opacity-40" : "cursor-pointer"
+        )}
+      >
+        {/* center (0 dB) line */}
+        <div className="absolute left-1/2 top-1/2 h-px w-3 -translate-x-1/2 -translate-y-1/2 bg-white/30" />
+        {/* fill from center to the thumb */}
+        <div
+          className="absolute left-1/2 w-1.5 -translate-x-1/2 rounded-full"
+          style={{ top: `${fillFrom}%`, height: `${fillHeight}%`, backgroundColor: disabled ? "rgba(255,255,255,0.25)" : SWITCH_ON }}
+        />
+        {/* thumb */}
+        <div
+          className="absolute left-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.5)]"
+          style={{ top: `${pct}%` }}
+        />
+      </div>
+      <span className="text-[10px] font-medium tabular-nums text-muted-foreground">{label}</span>
+    </div>
   );
 }
 
 export function SettingsScreen({ onBack }: { onBack: () => void }) {
-  // quality + enhancer live in external stores — subscribe, don't snapshot
+  // BOTH stores are subscribed by VERSION — the page re-renders on every change
+  // and each control reads the fresh truth of ONLY its own feature.
   const quality = useSyncExternalStore(subscribeQuality, getPreferredQuality, () => "high" as PreferredQuality);
-  const enhV = useSyncExternalStore(subscribeEnhancer, () => 0, () => 0);
+  const enhV = useSyncExternalStore(subscribeEnhancer, enhancerVersion, () => 0);
   void enhV;
+
   const high = quality === "high";
   const eq = getEqState();
+  const eqOn = getEqEnabled();
   const norm = getNormalizeState();
+  const stereo = getStereoState();
   const [eqOpen, setEqOpen] = useState(false);
 
   return (
     <div className="space-y-6 pb-8">
       {/* header — the same grammar as Downloads / Liked / Album pages */}
       <div className="flex items-center gap-3 pb-1 pt-1">
-        <button onClick={onBack} className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-surface-2 transition hover:bg-surface-3" aria-label="Back">
+        <button
+          onClick={onBack}
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-surface-2 transition hover:bg-surface-3"
+          aria-label="Back"
+        >
           <ArrowLeft className="h-5 w-5" />
         </button>
         <div className="min-w-0">
@@ -94,60 +259,57 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
         </div>
       </div>
 
-      <div className="space-y-2.5">
-        {/* STREAM QUALITY — tap toggles High ↔ Data saver (same store as the HQ chip) */}
+      <div className="space-y-3">
+        <SectionLabel>Sound</SectionLabel>
+
+        {/* STREAM QUALITY — its own switch, same store as the HQ chip */}
         <SettingsRow
           icon={<Gauge className="h-5 w-5" />}
           title="Stream quality"
-          subtitle={high ? "High — the best stream this device can decode" : "Data saver — smallest usable stream"}
-          onClick={() => setPreferredQuality(high ? "saver" : "high")}
-          trailing={
-            <span
-              className={cn(
-                "shrink-0 rounded-full px-3 py-1 text-[11px] font-bold tabular-nums",
-                high ? "bg-white/15 text-foreground" : "bg-white/10 text-muted-foreground"
-              )}
-            >
-              {high ? "HIGH" : "SAVER"}
-            </span>
+          subtitle={
+            high
+              ? "High — the best stream this device can decode. Applies from the next song."
+              : "Data saver — smallest usable stream. Applies from the next song."
           }
+          onClick={() => setPreferredQuality(high ? "saver" : "high")}
+          trailing={<Toggle checked={high} onChange={(v) => setPreferredQuality(v ? "high" : "saver")} label="High stream quality" />}
         />
 
-        {/* NORMALIZE LOUDNESS — Level 2, attenuation-only */}
+        {/* NORMAL LOUDNESS — its own switch, one store entry */}
         <SettingsRow
           icon={<Volume2 className="h-5 w-5" />}
           title="Normal loudness"
           subtitle={norm.on ? "On — every song at one consistent volume" : "Off — songs keep their original volume"}
           onClick={() => setNormalize(!norm.on)}
-          trailing={
-            <span
-              role="switch"
-              aria-checked={norm.on}
-              className={cn("relative h-6 w-11 shrink-0 rounded-full transition", norm.on ? "bg-[var(--accent)]" : "bg-white/15")}
-            >
-              <span
-                className={cn(
-                  "absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all",
-                  norm.on ? "left-[22px]" : "left-0.5"
-                )}
-              />
-            </span>
-          }
+          trailing={<Toggle checked={norm.on} onChange={setNormalize} label="Normalize loudness" />}
         />
 
-        {/* EQUALIZER — tap expands the 10-band EQ inline */}
+        {/* EQUALIZER — the switch turns the EQ on/off; tapping the row expands the sliders */}
         <SettingsRow
           icon={<AudioLines className="h-5 w-5" />}
           title="Equalizer"
-          subtitle={eqOpen ? (eq.preset === "Flat" ? "10 bands · custom" : `Preset: ${eq.preset}`) : "Tap to open the 10-band EQ"}
+          subtitle={
+            eqOn
+              ? eqOpen
+                ? eq.preset === "Flat" && eq.gains.some((g) => g !== 0)
+                  ? "Custom curve · 10 bands"
+                  : `Preset: ${eq.preset}`
+                : "On — tap to open the 10-band EQ"
+              : "Off — the sliders keep your curve, nothing is applied"
+          }
           onClick={() => setEqOpen((v) => !v)}
           expanded={eqOpen}
           trailing={
-            <ChevronDown className={cn("h-4.5 w-4.5 shrink-0 text-muted-foreground transition-transform", eqOpen && "rotate-180")} />
+            <div className="flex shrink-0 items-center gap-2">
+              <Toggle checked={eqOn} onChange={setEqEnabled} label="Equalizer on" />
+              <ChevronDown
+                className={cn("h-4.5 w-4.5 text-muted-foreground transition-transform", eqOpen && "rotate-180")}
+              />
+            </div>
           }
         />
 
-        {/* the EQ body — opens in place, inside the settings page (user's ask) */}
+        {/* the EQ body — opens in place, inside the settings page */}
         {eqOpen && (
           <div className="rounded-2xl border border-border bg-surface-2 px-4 py-4">
             <div className="mb-3 flex items-center justify-between">
@@ -161,44 +323,81 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
                   onClick={() => setEqPreset(name as EqPreset)}
                   className={cn(
                     "rounded-full px-3 py-1.5 text-xs font-bold transition",
-                    eq.preset === name
-                      ? "bg-foreground text-background"
-                      : "bg-surface-3 text-muted-foreground hover:text-foreground"
+                    eq.preset === name ? "bg-foreground text-background" : "bg-surface-3 text-muted-foreground hover:text-foreground"
                   )}
                 >
                   {name}
                 </button>
               ))}
             </div>
-            <div className="mt-4 grid grid-cols-10 items-end gap-1">
+            <div className={cn("mt-4 flex items-stretch gap-1", !eqOn && "pointer-events-none")}>
               {EQ_FREQUENCY_LABELS.map((label, i) => (
-                <div key={label} className="flex flex-col items-center gap-1">
-                  <input
-                    type="range"
-                    min={-12}
-                    max={12}
-                    step={0.5}
-                    value={eq.gains[i] ?? 0}
-                    onChange={(e) => setEqBand(i, Number(e.target.value))}
-                    aria-label={`EQ band ${label} Hz`}
-                    className="h-24 w-6 accent-[#ff7d47] [writing-mode:vertical-lr] [direction:rtl]"
-                    style={{ writingMode: "vertical-lr", direction: "rtl" } as React.CSSProperties}
-                  />
-                  <span className="text-[10px] font-medium tabular-nums text-muted-foreground">{label}</span>
-                </div>
+                <EqSlider
+                  key={label}
+                  label={label}
+                  value={eq.gains[i] ?? 0}
+                  disabled={!eqOn}
+                  onChange={(db) => setEqBand(i, db)}
+                />
               ))}
             </div>
             <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-              Drag a slider up to boost a band, down to cut it. Presets snap all ten bands at once; your custom curve is
-              saved on this device and applied live to everything playing.
+              Drag a band up to boost it, down to cut it — it applies to the music instantly. The switch above turns the
+              whole EQ off without erasing your curve.
             </p>
           </div>
         )}
       </div>
 
+      <div className="space-y-3">
+        <SectionLabel>Speakers</SectionLabel>
+
+        {/* DUAL-SPEAKER CENTERING — the YT-Music/Spotify mid-of-the-phone image */}
+        <SettingsRow
+          icon={<Speaker className="h-5 w-5" />}
+          title="Center the sound"
+          subtitle={
+            stereo.center
+              ? "On — music sits between the phone's top and bottom speakers, like YouTube Music"
+              : "Off — mixes both speakers toward the middle so no one side dominates"
+          }
+          onClick={() => setCenter(!stereo.center)}
+          trailing={<Toggle checked={stereo.center} onChange={setCenter} label="Center the sound between the speakers" />}
+        />
+
+        {/* SPEAKER BALANCE — fine L/R tilt, live */}
+        <div className="rounded-2xl border border-border bg-surface-2 px-4 py-4">
+          <div className="flex items-center justify-between">
+            <p className="text-sm font-bold text-foreground">Speaker balance</p>
+            <span className="text-[11px] font-bold tabular-nums text-muted-foreground">
+              {stereo.balance === 0
+                ? "Center"
+                : `${stereo.balance < 0 ? "Left" : "Right"} +${Math.abs(Math.round(stereo.balance * 10))}`}
+            </span>
+          </div>
+          <div className="mt-3 flex items-center gap-3">
+            <span className="text-[10px] font-bold text-muted-foreground">L</span>
+            <input
+              type="range"
+              min={-100}
+              max={100}
+              step={5}
+              value={Math.round(stereo.balance * 100)}
+              onChange={(e) => setBalance(Number(e.target.value) / 100)}
+              aria-label="Speaker balance, left to right"
+              className="h-1.5 w-full flex-1 accent-[#ff6b4a]"
+            />
+            <span className="text-[10px] font-bold text-muted-foreground">R</span>
+          </div>
+          <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+            Only if a device still leans: slide toward the quieter speaker. It applies while the song plays.
+          </p>
+        </div>
+      </div>
+
       <p className="px-1 text-xs leading-relaxed text-muted-foreground">
-        Stream quality changes apply from the next song; loudness and EQ act on the current one immediately. Nothing here
-        needs an account — Wave stores your choices on this device.
+        Stream quality changes apply from the next song; loudness, EQ and speaker settings act on the current one
+        immediately. Nothing here needs an account — Wave stores your choices on this device.
       </p>
     </div>
   );

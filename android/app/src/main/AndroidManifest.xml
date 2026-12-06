@@ -39,12 +39,17 @@
 
         <!-- Background play: JS starts/stops this around audible playback; the
              foreground mediaPlayback service keeps the WebView's audio alive.
-             stopWithTask ensures swiping the app away also stops the music. -->
+             stopWithTask=false hands onTaskRemoved() to the service when the
+             user closes Wave from recents — the service's own player then
+             continues the music and the media card (the system media player:
+             lock screen / Quick Settings / OEM media pills) stays in control,
+             YouTube-Music style. Music ends when the user pauses it, the queue
+             runs out, or the card itself is swiped away. -->
         <service
             android:name=".MediaPlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

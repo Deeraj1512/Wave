@@ -15,6 +15,18 @@
  * (its card comes from the MediaSession API in mediaSession.ts instead).
  */
 
+export interface NativeQueueItem {
+  title: string;
+  artist: string;
+  album?: string;
+  cover?: string;
+  /** Track length in SECONDS (0/undefined when unknown). */
+  duration?: number;
+  /** ABSOLUTE stream URL (AAC lane) the native MediaPlayer can stream by
+   *  itself — this is what keeps the music alive after the app is closed. */
+  url: string;
+}
+
 export interface NativeMediaMeta {
   title: string;
   artist: string;
@@ -31,12 +43,21 @@ export interface NativeMediaMeta {
   shuffle?: boolean;
   /** Lock-screen loop button state: 0 = off · 1 = loop all · 2 = loop one. */
   repeat?: number;
+  /** ABSOLUTE stream URL of the CURRENT track (AAC lane). While the WebView is
+   *  alive it owns playback; the service only REMEMBERS this. The moment the
+   *  user closes the app from recents while audible, the service starts its own
+   *  player from this URL at the current second — music and the media card
+   *  (the system media player / "dynamic island" equivalent) keep going. */
+  streamUrl?: string;
+  /** UPCOMING tracks (starting with the NEXT one, capped at ~25) — lets the
+   *  native player auto-advance through the queue after the app is closed. */
+  queue?: NativeQueueItem[];
 }
 
 type WaveAudioPlugin = {
   start?: () => unknown;
   stop?: () => unknown;
-  update?: (meta: NativeMediaMeta) => unknown;
+  update?: (meta: NativeMediaMeta & Record<string, unknown>) => unknown;
   requestNotificationPermission?: () => unknown;
   getNativeState?: () => Promise<{ running?: boolean; playing?: boolean }>;
 };

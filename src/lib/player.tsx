@@ -3,7 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Lang, Track } from "./types";
 import { audioUrlFor, radioApi, searchApi, IS_NATIVE, resolveNativeAudio, invalidateNativeAudio, browserSupportsOpus } from "./api";
-import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState } from "./nativeBackground";
+import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState, type NativeQueueItem } from "./nativeBackground";
 import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
@@ -2009,6 +2009,42 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const modeHint = [shuffle ? "Shuffle on" : "", repeat === 1 ? "Loop all" : "", repeat === 2 ? "Loop one" : ""]
     .filter(Boolean)
     .join(" · ");
+  // ── APK takeover payload helpers ────────────────────────────────────────────
+  // While the WebView is alive it owns playback; the service only REMEMBERS
+  // these two payloads. If the user CLOSES the app from recents while audible,
+  // the service starts its own MediaPlayer from the remembered URL at the
+  // current second — music and the system media card (the Android "dynamic
+  // island" equivalent: the pill/lock-screen/Quick-Settings player) keep going,
+  // and the native player auto-advances through the remembered queue.
+  // The AAC lane (not the WebView's opus) is used on purpose: Android's
+  // MediaPlayer handles MP4/AAC range-seeking the most reliably.
+  const nativeTakeoverUrl = useCallback((t: Track | null | undefined) => {
+    if (!t || typeof window === "undefined") return undefined;
+    try {
+      return `${window.location.origin}${audioUrlFor(t.id, t.title, t.artist, t.duration, "aac", "high")}`;
+    } catch {
+      return undefined;
+    }
+  }, []);
+
+  const nativeTakeoverQueue = useCallback((start: number): NativeQueueItem[] | undefined => {
+    if (typeof window === "undefined") return undefined;
+    const items = queueRef.current.slice(start, start + 25);
+    if (items.length === 0) return undefined;
+    try {
+      return items.map((x) => ({
+        title: x.title,
+        artist: x.artist,
+        album: (x.album || x.movie || "").trim() || undefined,
+        cover: x.cover,
+        duration: x.duration > 0 ? x.duration : undefined,
+        url: `${window.location.origin}${audioUrlFor(x.id, x.title, x.artist, x.duration, "aac", "high")}`,
+      }));
+    } catch {
+      return undefined;
+    }
+  }, []);
+
   // track-change detector: the card's seek bar must restart from 0 on a NEW
   // song (the service keeps extrapolating the old position otherwise), but a
   // mid-song re-push (shuffle/repeat toggle) must NOT rewind it
@@ -2028,7 +2064,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           }
         : null
     );
-    // APK card mirrors the same content (null tears the service + card down)
+    // APK card mirrors the same content (null tears the service + card down).
+    // streamUrl + queue ride along so the service can take playback over if
+    // the app is closed while audible.
     notifyNativeMedia(
       current
         ? {
@@ -2039,10 +2077,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             playing: isPlayingRef.current,
             duration: current.duration > 0 ? current.duration : undefined,
             position: idChanged ? 0 : undefined,
+            streamUrl: nativeTakeoverUrl(current),
+            queue: nativeTakeoverQueue(queueIndexRef.current + 1),
           }
         : null
     );
-  }, [current?.id, current?.title, current?.artist, current?.album, current?.movie, current?.cover]);
+  }, [current?.id, current?.title, current?.artist, current?.album, current?.movie, current?.cover, nativeTakeoverUrl, nativeTakeoverQueue]);
 
   // mirror isPlaying — a stale state renders a dead ⏸/▶ button
   useEffect(() => {
