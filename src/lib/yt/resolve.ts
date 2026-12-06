@@ -48,6 +48,25 @@ function noteGated() {
   lastGateAt = Date.now();
   if (gatedStreak >= BREAKER_THRESHOLD) breakerOpenUntil = Date.now() + BREAKER_COOLDOWN;
 }
+
+/**
+ * GATE CLASSIFICATION (batch20 — the "songs show but never play" bug fix):
+ * True ONLY for YouTube's IP bot wall. Everything else YouTube refuses — deleted
+ * / region-locked / stale ids (`ERROR "This video is unavailable"`), licensing
+ * `UNPLAYABLE` reasons, HTTP 5xx — is a per-video or transient failure, NOT a
+ * gate. The old code counted ANY non-OK status toward the gate streak, so two
+ * stale tracks tripped a false "bot-gate": for the next 90 s every resolve was
+ * skipped outright on a perfectly healthy network and playback fell to the
+ * embed engine (which can also refuse licensed videos) — the app looked
+ * completely dead. The sibling fallback already handles per-video refusals;
+ * they must not poison the gate.
+ */
+export function isBotGate(status?: string, reason?: string): boolean {
+  if (status === "LOGIN_REQUIRED") return true;
+  if (status === "UNPLAYABLE" && /bot|sign in/i.test(reason ?? "")) return true;
+  return false;
+}
+
 function noteOk() {
   gatedStreak = 0;
   breakerOpenUntil = 0;
@@ -259,10 +278,11 @@ export async function resolveStream(
     const pr = await player(c, videoId);
     if (!pr.ok || pr.formats.length === 0) {
       chainDebug.push({ client: c.name, status: pr.status ?? "fail", reason: pr.reason, formats: pr.formats.length });
-      // LOGIN_REQUIRED / bot-gate → exclude this client for this video for 10 min
       if (pr.status && pr.status !== "OK") {
         excludeClient(videoId, c.name);
-        noteGated();
+        // Only the real bot wall feeds the breaker/gate (see isBotGate). Per-video
+        // refusals and transport errors stay local to this videoId.
+        if (isBotGate(pr.status, pr.reason)) noteGated();
       }
       continue;
     }

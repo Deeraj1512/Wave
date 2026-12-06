@@ -281,17 +281,20 @@ export function MiniPlayer({ onToggleQueuePanel, queuePanelOpen }: { onToggleQue
 
   return (
     <div className="pointer-events-auto relative" data-wave-ptr-ignore>
-      {/* muted-autoplay recovery pill — the very next tap restores sound */}
+      {/* muted-autoplay recovery pill — the very next tap restores sound.
+          batch20: the old pill was a tiny text-xs chip in the top-right corner —
+          users missed it entirely and read a muted embed as "the song won't play
+          at all". Centered, larger, higher-contrast: impossible to miss. */}
       {soundBlocked && isPlaying && (
         <button
           onClick={(e) => {
             e.stopPropagation();
             restoreSound();
           }}
-          className="absolute -top-11 right-3 z-20 flex animate-pulse items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-bold text-black shadow-xl"
+          className="absolute -top-10 left-1/2 z-20 flex -translate-x-1/2 animate-pulse items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-black text-black shadow-2xl ring-2 ring-black/20"
           aria-label="Tap for sound"
         >
-          <VolumeX className="h-3.5 w-3.5" />
+          <VolumeX className="h-4 w-4" />
           Tap for sound
         </button>
       )}

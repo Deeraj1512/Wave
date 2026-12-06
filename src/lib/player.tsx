@@ -1300,6 +1300,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             armDirect(opts.directUrl, onErrDirect);
             return;
           }
+          // GATED FAST-FLIP (batch20): when the bot-gate is already known active,
+          // a resolve attempt is wasted seconds of frozen buffering — resolveStreamSmart
+          // returns null without making a single /player call (that's the whole point of
+          // the gate). Saved copies and still-valid session URLs above keep playing
+          // (googlevideo URLs stay IP-valid ~6h even while the gate is up); everything
+          // else goes STRAIGHT to the embed engine instead of staring at the spinner.
+          if (IS_NATIVE && isGateLikely()) {
+            settled = true;
+            return flipToEmbed();
+          }
           if (!IS_NATIVE) {
             // WEB: the proxy IS the resolve path (CORS forbids the in-process chain).
             // quality rides along: the sound-quality chip's high/saver choice.
