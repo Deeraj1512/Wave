@@ -8,7 +8,7 @@ import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
-import { setPreferredCodec, getPreferredQuality } from "./yt/resolve";
+import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
 import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
@@ -522,6 +522,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const processedElRef = useRef<HTMLAudioElement | null>(null);
   const rawElRef = useRef<HTMLAudioElement | null>(null);
   const armedEls = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
+  /** bumped whenever the ACTIVE element changes lane (processed ↔ raw) — the
+   *  progress/ended/error wiring effect re-runs so BOTH lanes always carry the
+   *  auto-advance / progress / rescue listeners (batch27: before this, any raw-
+   *  lane session silently lost ended → auto-advance died and mid-play errors
+   *  were never rescued). */
+  const [audioElEpoch, setAudioElEpoch] = useState(0);
 
   /** Listener contract (background bridge + pause anchor) — attached ONCE per element. */
   const armListeners = useCallback((a: HTMLAudioElement) => {
@@ -575,7 +581,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // CORS). Same-origin (web /api/audio) and blob: sources are unaffected.
     // Set BEFORE any src assignment — safe for every processed-lane source.
     a.crossOrigin = "anonymous";
-    audioRef.current = a;
+    if (audioRef.current !== a) {
+      audioRef.current = a;
+      setAudioElEpoch((e) => e + 1); // re-wire progress/ended/rescues onto this lane
+    }
     registerAudioElement(a); // attach the Web-Audio graph (idempotent)
     return a;
   }, [armListeners]);
@@ -592,7 +601,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // and a CORS-mode request would FAIL THE LOAD outright (no playback at
     // all). Un-sourced + no-cors keeps the direct lane audible.
     a.removeAttribute("crossorigin");
-    audioRef.current = a;
+    if (audioRef.current !== a) {
+      audioRef.current = a;
+      setAudioElEpoch((e) => e + 1); // re-wire progress/ended/rescues onto this lane
+    }
     setCurrentAudioElement(a); // enhancer targets it WITHOUT a graph — no taint risk
     return a;
   }, [armListeners]);
@@ -628,8 +640,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // No proxy (older WebView / port busy) → the
   // raw lane plays direct, unprocessed — audio over silence, always.
   const proxyPortRef = useRef<number | null>(null);
+  /** consecutive proxied arms that FAILED to deliver audio — ≥2 degrades the
+   *  proxy for 10 minutes (the raw lane plays direct, audible, unprocessed).
+   *  Batch26's ladder never did this: a broken proxy re-armed through the SAME
+   *  dead pipe on every retry and only the embed remained — total silence. */
+  const proxyFailStreakRef = useRef(0);
+  const proxyDisabledUntilRef = useRef(0);
   const nativeProxySrc = useCallback(async (url: string): Promise<string | null> => {
     if (!IS_NATIVE) return null;
+    if (Date.now() < proxyDisabledUntilRef.current) return null; // degraded — raw lane
     try {
       if (proxyPortRef.current == null) {
         const port = await getNativeAudioProxy();
@@ -970,6 +989,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // ── direct engine: load + play, with a hard timeout so gated resolves never stall ──
   /** generation token — a stale `{once}` listener from a superseded load must never act */
   const directLoadSeqRef = useRef(0);
+  /** last time the user was told the bot-gate routed playback to the embed — the notice stays quiet for 10 min after */
+  const lastGateNoticeAtRef = useRef(0);
 
   // ── native takeover stream cache (the "close the app, music keeps going" fix) ──
   // The OLD payload handed Android's MediaPlayer `https://localhost/api/audio/…`
@@ -1025,6 +1046,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const prefetchTakeoverUrls = useCallback((tracks: (Track | null | undefined)[]) => {
     if (!IS_NATIVE) return;
+    // THE GATE HAMMER (batch27): each prefetch runs the full 3-client /player
+    // chain — ×3 tracks per song tap. While the bot-gate is active that is a
+    // barrage against the very endpoint that flagged us. Skip while gated; the
+    // takeover payload simply stays empty (close-the-app keeps nothing to
+    // continue) and refills the moment the gate lifts.
+    if (isGateLikely()) return;
     for (const t of tracks) {
       if (!t?.id || takeoverUrlCacheRef.current.has(t.id) || takeoverPrefetchingRef.current.has(t.id)) continue;
       takeoverPrefetchingRef.current.add(t.id);
@@ -1115,6 +1142,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           if (track.duration > 30 && el.duration < track.duration * 0.85) setPreviewLimited(true);
           setQueue((q) => q.map((t) => (t.id === track.id ? { ...t, duration: Math.round(el.duration) } : t)));
         }
+        // the PROCESSED lane delivered metadata → the loopback proxy is healthy
+        // again: clear the failure streak so future songs get the full (EQ/
+        // loudness/speaker-stage) path (batch27)
+        if (el === processedElRef.current) proxyFailStreakRef.current = 0;
       };
 
       /** attach the listener contract + stall timer + start playback (shared by both runtimes) */
@@ -1149,7 +1180,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (directTimerRef.current) clearTimeout(directTimerRef.current);
-        directTimerRef.current = setTimeout(flipToEmbed, 4000);
+        // native: the loopback proxy hop (connect + upstream GET) needs more than
+        // 4 s on mobile data — 4 s killed healthy arms and yanked the embed in
+        directTimerRef.current = setTimeout(flipToEmbed, IS_NATIVE ? 10000 : 4000);
         el.src = src;
         fadeIn(220); // no click/pop on the first audible sample (Web-Audio fade)
         el.play().catch((err: unknown) => {
@@ -1192,12 +1225,25 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         clearTimeout(deadline);
         // NATIVE: route cross-origin streams through the on-device loopback proxy
         // so the processed element's Web-Audio graph stays legal (EQ / loudness /
-        // speaker stage audible). Falls back to the raw direct lane when the proxy
-        // cannot start — audio over silence, always.
+        // speaker stage audible). AUDIBLE-FIRST LADDER (batch27): if the proxied
+        // arm fails, the SAME bytes are retried on the RAW lane (direct, audible,
+        // unprocessed) BEFORE the expensive re-resolve/embed ladder — batch26
+        // routed every retry back through the same dead pipe, so a broken proxy
+        // meant total silence. Two failures degrade the proxy for 10 min.
         if (IS_NATIVE && !isCorsCleanSrc(src)) {
           void nativeProxySrc(src).then((proxied) => {
             if (directLoadSeqRef.current !== mySeq) return; // superseded while wrapping
-            arm(proxied ?? src, onErr);
+            if (!proxied) return arm(src, onErr); // proxy off/degraded → raw lane, audible
+            const onProxiedErr = () => {
+              if (directLoadSeqRef.current !== mySeq) return;
+              proxyFailStreakRef.current++;
+              proxyPortRef.current = null; // the server may have died — re-query the plugin next time
+              if (proxyFailStreakRef.current >= 2) {
+                proxyDisabledUntilRef.current = Date.now() + 10 * 60_000;
+              }
+              arm(src, onErr); // same source, direct + audible — then the ladder
+            };
+            arm(proxied, onProxiedErr);
           });
           return;
         }
@@ -1284,7 +1330,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           const stream = await resolveNativeAudio(track.id, track.title, track.artist, track.duration);
           if (!isLive()) return; // superseded, or the deadline already flipped to embed
           settled = true;
-          if (!stream) return flipToEmbed();
+          if (!stream) {
+            // GATE AWARE (batch27): resolve is null and the bot-gate is active —
+            // the embed engine IS the playback path now. Tell the user why (once
+            // per while) instead of sitting in silent buffering.
+            if (isGateLikely() && typeof window !== "undefined" && Date.now() - lastGateNoticeAtRef.current > 10 * 60_000) {
+              lastGateNoticeAtRef.current = Date.now();
+              window.dispatchEvent(new Event("dhun:stream-gated"));
+            }
+            return flipToEmbed();
+          }
           // takeover cache: the resolved URL this device minted is what the native
           // service must remember for the close-the-app takeover (dynamic island)
           takeoverUrlCacheRef.current.set(track.id, stream.url);
@@ -1766,7 +1821,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       a.removeEventListener("error", onError);
       a.removeEventListener("stalled", onStalled);
     };
-  }, [stopSim, tickProgress, loadDirect]);
+    // audioElEpoch: the ACTIVE element changes lane (processed ↔ raw) at arm
+    // time — this effect MUST re-run onto the new lane or raw-lane sessions lose
+    // ended (no auto-advance), progress and the mid-play rescues (batch27 fix).
+  }, [stopSim, tickProgress, loadDirect, audioElEpoch]);
 
   const togglePlay = useCallback(() => {
     // resume may come from the OS card — same gesture contract as playTrack
@@ -1856,6 +1914,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   }, [getAudio, startSim, clearSimTick, loadDirect]);
 
   // reflect audio play/pause into isPlaying (direct engine)
+  // audioElEpoch: follow lane switches (see the wiring effect above) — on a raw
+  // lane the ⏸/▶ button and the native card must still mirror reality (batch27)
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
@@ -1871,7 +1931,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       a.removeEventListener("play", onPlay);
       a.removeEventListener("pause", onPause);
     };
-  }, []);
+  }, [audioElEpoch]);
 
   const next = useCallback(() => {
     void advanceRef.current(false);

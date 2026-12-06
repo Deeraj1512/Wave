@@ -246,11 +246,23 @@ export function MiniPlayer({ onToggleQueuePanel, queuePanelOpen }: { onToggleQue
     const onSleepFired = () => {
       toast({ title: "Sleep timer finished", description: "Playback paused — sleep well.", duration: 4500 });
     };
+    // batch27: YouTube's bot-gate is active (direct stream resolve is refused) —
+    // the IFrame embed engine delivers the audio instead. Say so once, so the
+    // user knows the app is alive and WHY the sound comes a beat later.
+    const onGated = () => {
+      toast({
+        title: "YouTube is blocking direct streams right now",
+        description: "Playing through YouTube's own player instead. This usually clears on its own.",
+        duration: 7000,
+      });
+    };
     window.addEventListener("dhun:playback-blocked", onBlocked);
     window.addEventListener("dhun:sleep-fired", onSleepFired);
+    window.addEventListener("dhun:stream-gated", onGated);
     return () => {
       window.removeEventListener("dhun:playback-blocked", onBlocked);
       window.removeEventListener("dhun:sleep-fired", onSleepFired);
+      window.removeEventListener("dhun:stream-gated", onGated);
     };
   }, [toast]);
 

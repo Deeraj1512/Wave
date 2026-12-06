@@ -40,17 +40,41 @@ const BREAKER_THRESHOLD = 8;
 const BREAKER_COOLDOWN = 3 * 60 * 1000;
 let gatedStreak = 0;
 let breakerOpenUntil = 0;
+/** last time /player answered the bot-gate (LOGIN_REQUIRED / bot UNPLAYABLE) */
+let lastGateAt = 0;
 
 function noteGated() {
   gatedStreak++;
+  lastGateAt = Date.now();
   if (gatedStreak >= BREAKER_THRESHOLD) breakerOpenUntil = Date.now() + BREAKER_COOLDOWN;
 }
 function noteOk() {
   gatedStreak = 0;
   breakerOpenUntil = 0;
+  lastGateAt = 0;
 }
 export function breakerStatus() {
   return breakerOpenUntil > Date.now() ? Math.ceil((breakerOpenUntil - Date.now()) / 1000) : 0;
+}
+
+/**
+ * THE 2026 BOT-GATE (the "songs don't play at all" root cause): YouTube answers
+ * /player with LOGIN_REQUIRED "Sign in to confirm you're not a bot" for flagged
+ * IPs — every tokenless client at once, while /search keeps working. When that
+ * state is active, EVERY resolve attempt burns 3 gated /player calls, deepens
+ * the flag (their own breaker comment learned this the hard way) and costs the
+ * user 10–20 s of silent buffering before the embed takes over.
+ *
+ * isGateLikely() is the cheap tell: 2+ consecutive gated chains within the last
+ * 90 s. While it is true, the player SKIPS the resolve entirely and goes
+ * straight to the IFrame embed engine (YouTube's official delivery path — it
+ * works from the same IP because it runs on YouTube's own page). Once per
+ * cooldown the chain is allowed to run again, so the app self-heals the moment
+ * YouTube lifts the gate — no app update, no restart.
+ */
+export function isGateLikely(): boolean {
+  if (breakerOpenUntil > Date.now()) return true;
+  return gatedStreak >= 2 && Date.now() - lastGateAt < 90_000;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -368,13 +392,21 @@ export async function resolveStreamSmart(
   videoId: string,
   meta?: { title?: string; artist?: string; durationSec?: number; codec?: PreferredCodec; quality?: PreferredQuality }
 ): Promise<(ResolvedStream & { requestedVideoId: string; viaSibling: boolean }) | null> {
+  // FAIL FAST under the bot-gate: zero /player calls (they only deepen the flag
+  // and cost seconds of buffering) — the caller drops to the embed engine.
+  if (isGateLikely()) {
+    chainDebug = [{ client: "gate", status: "skip (bot-gate active — embed engine)" }];
+    return null;
+  }
   const direct = await resolveStream(videoId, {
     ...(meta?.codec ? { codec: meta.codec } : {}),
     ...(meta?.quality ? { quality: meta.quality } : {}),
   });
   if (direct) return { ...direct, requestedVideoId: videoId, viaSibling: false };
 
-  if (meta?.title && meta.title !== "Unknown") {
+  // Sibling probing runs the WHOLE client chain per candidate — under the gate
+  // that is a /player barrage. Skip it while the gate is active.
+  if (meta?.title && meta.title !== "Unknown" && !isGateLikely()) {
     const sib = await findPlayableSibling(videoId, meta.title, meta.artist ?? "", meta.durationSec);
     if (sib) {
       const r = await resolveStream(sib, {

@@ -70,8 +70,20 @@ public final class AudioProxyServer {
                     try {
                         final Socket client = s.accept();
                         exec.execute(() -> handle(client));
-                    } catch (Exception e) {
+                    } catch (java.net.SocketException e) {
                         return; // socket closed while stopping — exit quietly
+                    } catch (Exception e) {
+                        // TRANSIENT accept failure (EMFILE under the media loader's
+                        // burst of ranged requests) must NOT kill the acceptor —
+                        // batch26's `return` left the server bound but deaf: every
+                        // later element load timed out and the ladder fell to the
+                        // embed while the proxy port still looked valid. Back off
+                        // briefly and keep accepting.
+                        try {
+                            Thread.sleep(50);
+                        } catch (InterruptedException ie) {
+                            return;
+                        }
                     }
                 }
             }, "wave-proxy-accept");
@@ -143,7 +155,9 @@ public final class AudioProxyServer {
             conn = (HttpURLConnection) u.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(10000);
-            conn.setReadTimeout(30000);
+            // 60s (was 30s): a slow cell network can stall the upstream mid-song —
+            // at 30s the proxy cut healthy streams and the element errored
+            conn.setReadTimeout(60000);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Wave/1.0");
             if (range != null && !range.isEmpty()) conn.setRequestProperty("Range", range);
