@@ -20,7 +20,15 @@ const config: CapacitorConfig = {
     androidScheme: "https",
   },
   android: {
-    allowMixedContent: false,
+    // BATCH30: the on-device loopback media proxy (http://127.0.0.1:<port>) is
+    // an http scheme inside this https://localhost app origin. Chromium's mixed
+    // content checker treats loopback as potentially trustworthy in current
+    // versions, but several OEM WebViews still apply the legacy blocker to
+    // MEDIA element loads — the proxied arm then errors on every song and the
+    // raw-lane fallback keeps audio but silently loses EQ/loudness/stage.
+    // ALLOWED here; everything remote stays https-only via
+    // network_security_config.xml (cleartext permitted for loopback ONLY).
+    allowMixedContent: true,
     webContentsDebuggingEnabled: true,
     // Android 15 (targetSdk 35) enforces edge-to-edge: without this the WebView
     // draws UNDER the status bar — the Wave wordmark collided with the clock.

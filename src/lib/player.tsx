@@ -10,7 +10,7 @@ import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
 import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
 import { recordEngine, recordTrackTitle, recordProxy, recordProblem } from "./playbackHealth";
-import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn } from "./audioEnhancer";
+import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn, enhancerSilentRisk } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
 import { getDownloadedAudio } from "./downloads";
@@ -648,11 +648,24 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
    *  dead pipe on every retry and only the embed remained — total silence. */
   const proxyFailStreakRef = useRef(0);
   const proxyDisabledUntilRef = useRef(0);
+  /** BATCH30 — the processed lane's OWN degrade counters, separate from the
+   *  proxy's: consecutive songs that played with a live-but-silent Web-Audio
+   *  graph. The batch30 root cause (buildGraph threw after the element was
+   *  sourced) produced exactly this state — element "playing", zero error
+   *  events, diagnostics healthy, no sound at all. ≥2 strikes degrade the
+   *  processed lane for 10 minutes (raw lane plays direct, audible,
+   *  unprocessed) — audible always beats processed. */
+  const graphFailStreakRef = useRef(0);
+  const graphDisabledUntilRef = useRef(0);
+  const graphSilenceTicksRef = useRef(0);
+  /** armed by arm() while the PROCESSED lane plays: replays the current song
+   *  on the raw lane at the current second when the watchdog fires. */
+  const rescueRef = useRef<() => void>(() => {});
   const nativeProxySrc = useCallback(async (url: string): Promise<string | null> => {
     if (!IS_NATIVE) return null;
-    if (Date.now() < proxyDisabledUntilRef.current) {
+    if (Date.now() < proxyDisabledUntilRef.current || Date.now() < graphDisabledUntilRef.current) {
       recordProxy(null, true);
-      return null; // degraded — raw lane
+      return null; // degraded (proxy failures or batch30 graph strikes) — raw lane
     }
     // BATCH29 HARDENING: the plugin call must ALWAYS settle. A Capacitor bridge
     // lost mid-call (WebView teardown race) can leave this promise pending
@@ -679,6 +692,41 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       recordProxy(null, false);
       return null;
     }
+  }, []);
+
+  // ── BATCH30 AUDIBILITY WATCHDOG ─────────────────────────────────────────────
+  // The one failure every arm/resolve/embed ladder can miss: the element claims
+  // to play — no error event, currentTime advancing — while the Web-Audio graph
+  // claims its audio and feeds NOTHING to the speakers (a context that never
+  // leaves "suspended", or a build that died after the element was claimed).
+  // batch30's root cause produced exactly this state and no ladder could see
+  // it. While the direct engine drives the PROCESSED element, a context that
+  // stays non-running for ~3 s of play fires the rescue: the same song re-arms
+  // on the raw lane (direct, audible, unprocessed) at the current second. Two
+  // strikes degrade the processed lane for 10 minutes.
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (!isPlayingRef.current || engineRef.current !== "direct" || audioRef.current !== processedElRef.current) {
+        graphSilenceTicksRef.current = 0;
+        return;
+      }
+      if (!enhancerSilentRisk()) {
+        graphSilenceTicksRef.current = 0;
+        return;
+      }
+      graphSilenceTicksRef.current += 1;
+      if (graphSilenceTicksRef.current < 3) return;
+      graphSilenceTicksRef.current = 0;
+      graphFailStreakRef.current += 1;
+      if (graphFailStreakRef.current >= 2) {
+        graphDisabledUntilRef.current = Date.now() + 10 * 60_000;
+      }
+      recordProblem("The audio engine went silent — replaying this song direct (sound first, EQ bypassed)");
+      const rescue = rescueRef.current;
+      rescueRef.current = () => {}; // one shot — the next arm re-arms it
+      rescue();
+    }, 1000);
+    return () => clearInterval(id);
   }, []);
 
   const clearSimTick = useCallback(() => {
@@ -1139,7 +1187,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         audioRef.current?.pause();
         if (engineRef.current === "direct") embedPlay(track);
       };
-      const onLoaded = () => {
+      const onLoaded = (startAtEff?: number) => {
         if (directLoadSeqRef.current !== mySeq) return;
         if (directTimerRef.current) {
           clearTimeout(directTimerRef.current);
@@ -1148,10 +1196,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setBuffering(false);
         const el = audioRef.current; // the element arm() actually picked
         if (!el) return;
-        // session-restore position — clamp inside the element's real length
-        if (startAt > 0 && Number.isFinite(el.duration) && el.duration > 0) {
+        // session-restore / rescue position — clamp inside the element's real length
+        const from = Math.max(0, Math.floor(startAtEff ?? startAt));
+        if (from > 0 && Number.isFinite(el.duration) && el.duration > 0) {
           try {
-            el.currentTime = Math.min(startAt, Math.max(0, el.duration - 1));
+            el.currentTime = Math.min(from, Math.max(0, el.duration - 1));
           } catch {
             /* a mid-load seek can throw — the song just starts from 0 */
           }
@@ -1164,18 +1213,27 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           setQueue((q) => q.map((t) => (t.id === track.id ? { ...t, duration: Math.round(el.duration) } : t)));
         }
         // the PROCESSED lane delivered metadata → the loopback proxy is healthy
-        // again: clear the failure streak so future songs get the full (EQ/
-        // loudness/speaker-stage) path (batch27)
-        if (el === processedElRef.current) proxyFailStreakRef.current = 0;
+        // again: clear the failure streaks so future songs get the full (EQ/
+        // loudness/speaker-stage) path (batch27 proxy, batch30 graph)
+        if (el === processedElRef.current) {
+          proxyFailStreakRef.current = 0;
+          graphFailStreakRef.current = 0;
+        }
       };
 
-      /** attach the listener contract + stall timer + start playback (shared by both runtimes) */
-      const arm = (src: string, onErr: () => void) => {
+      /** attach the listener contract + stall timer + start playback (shared by both runtimes)
+       *  batch30 options: forceRaw bypasses the lane picker (the audibility rescue replays
+       *  the current song direct + unprocessed); startAtOverride re-anchors the rescue's
+       *  restart at the second the silent state was detected. */
+      const arm = (src: string, onErr: () => void, o?: { forceRaw?: boolean; startAtOverride?: number }) => {
         // The lane element is picked from the SOURCE: CORS-clean srcs (same-origin
         // proxy, loopback proxy, blob) ride the processed element with the Web-Audio
         // graph; direct googlevideo (native, no CORS headers) MUST ride the raw
         // element — a sourced element fed a tainted stream outputs silence.
-        const el = elementForSrc(src);
+        // forceRaw (batch30 watchdog rescue) skips the picker: the graph was live
+        // but silent, so this song replays on the raw lane — audible first.
+        rescueRef.current = () => {}; // re-armed below only for the playing processed lane
+        const el = o?.forceRaw ? getAudioRaw() : elementForSrc(src);
         el.volume = volumeRef.current;
         // streamUrlRef drives session-restore: keep the RAW stream URL — a
         // loopback proxy URL carries an ephemeral port that dies with the
@@ -1189,7 +1247,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           }
         }
         streamUrlRef.current = { id: track.id, url: savedUrl };
-        el.addEventListener("loadedmetadata", onLoaded, { once: true });
+        el.addEventListener("loadedmetadata", () => onLoaded(o?.startAtOverride), { once: true });
         el.addEventListener("error", onErr, { once: true });
         if (paused) {
           // session restore (was paused): arm the source at the saved position,
@@ -1206,6 +1264,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         directTimerRef.current = setTimeout(flipToEmbed, IS_NATIVE ? 10000 : 4000);
         el.src = src;
         fadeIn(220); // no click/pop on the first audible sample (Web-Audio fade)
+        // BATCH30 AUDIBILITY LADDER: while the PROCESSED element plays, the
+        // component-scope watchdog watches for the live-but-silent graph state;
+        // ~3 s of it fires rescueRef — the same song re-armed on the RAW lane at
+        // the current second (direct, audible, unprocessed). Raw lanes cannot be
+        // silenced by the graph, so there the rescue stays a no-op.
+        if (el === processedElRef.current) {
+          rescueRef.current = () => {
+            if (directLoadSeqRef.current !== mySeq) return; // superseded
+            arm(src, onErr, { forceRaw: true, startAtOverride: audioRef.current?.currentTime || 0 });
+          };
+        }
         el.play().catch((err: unknown) => {
           if (pauseOnDenied && (err as DOMException | undefined)?.name === "NotAllowedError") {
             // autoplay policy denied the fresh page — don't PARK the song: the

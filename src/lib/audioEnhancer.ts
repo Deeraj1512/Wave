@@ -15,11 +15,28 @@
  *    clicks, no pops, a calmer stop than a hard gate.
  *
  * Runaway-safety rules (a silent app is worse than an unprocessed app):
- *  - The graph is attached lazily ONCE per element. Anything that throws or a
- *    context that won't run keeps the element UNWIRED (direct output, zero risk).
+ *  - The graph is attached lazily ONCE per element. Anything that throws keeps
+ *    the element UNWIRED (direct output, zero risk).
  *  - createMediaElementSource is a point of no return (an element can be sourced
- *    only once) — a WeakMap guards double-attachment.
+ *    only once) — it is therefore the LAST step of the build (batch30): the
+ *    whole graph is wired to ctx.destination BEFORE the element is claimed, so
+ *    no failure can ever leave an element sourced into a dead graph.
  *  - If the context ever suspends while the element is playing, we resume it.
+ *
+ * BATCH30 ROOT CAUSE (the total-silence regression, songs "show but never
+ * play"): the previous buildGraph created the source node FIRST and wired the
+ * stereo stage afterwards. The dry-path right-channel connect was written as
+ *     balR.connect(merge, 1, 1)
+ * which is invalid — a GainNode has ONE output, so output index 1 throws
+ * IndexSizeError (reproduced in Chromium: "output index (1) exceeds number of
+ * outputs (1)"). The catch swallowed the throw and the code assumed the
+ * element stayed unwired, but the source node had ALREADY claimed it: every
+ * song on the processed lane played into a graph with no connection to the
+ * destination — total silence, zero error events, every fallback ladder blind,
+ * diagnostics all healthy. Fixed twice over: correct routing (output 0 →
+ * merger input 1) AND source-last ordering so this class of bug is structurally
+ * impossible; plus an "Audio graph" health row and the player's audibility
+ * watchdog (see getEnhancerDiagnostics / enhancerSilentRisk).
  */
 
 const EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -173,17 +190,32 @@ interface Graph {
 }
 
 const graphs = new WeakMap<HTMLAudioElement, Graph>();
-let attachAttempted = new WeakSet<HTMLAudioElement>();
+/** elements that went through createMediaElementSource — the point of no
+ *  return; a second source call on these throws, so attach is a permanent
+ *  no-op for them. Elements whose build failed BEFORE the claim are retryable
+ *  (each new song's getAudio() tries again with a fresh context). */
+const sourcedEls = new WeakSet<HTMLAudioElement>();
 let fadeTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** the last graph-build failure ("" when none) — surfaced on the health card */
+let lastBuildError = "";
+
 function buildGraph(el: HTMLAudioElement): Graph | null {
+  let ctxRef: AudioContext | null = null;
+  let claimed = false; // true once createMediaElementSource succeeded
   try {
     const Ctx: typeof AudioContext | undefined =
       (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ??
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctx) return null;
-    const ctx = new Ctx();
-    const src = ctx.createMediaElementSource(el);
+    if (!Ctx) {
+      lastBuildError = "AudioContext unavailable";
+      return null;
+    }
+    const ctx = (ctxRef = new Ctx());
+
+    // BATCH30: build the ENTIRE graph first — filters → loudness → stereo
+    // stage → fade → destination — and only then claim the element. A throw
+    // below now leaves the element genuinely unwired (direct output, audible).
     const filters = EQ_BANDS.map((f, i) => {
       const b = ctx.createBiquadFilter();
       b.type = i === 0 ? "lowshelf" : i === EQ_BANDS.length - 1 ? "highshelf" : "peaking";
@@ -196,11 +228,11 @@ function buildGraph(el: HTMLAudioElement): Graph | null {
     normGain.gain.value = normalizeOn ? normFactor : 1;
     const fadeGain = ctx.createGain();
     fadeGain.gain.value = 1;
-    // series chain: src → f0 → … → f9 → norm → stereo stage → fade → destination
-    let node: AudioNode = src;
-    for (const f of filters) {
-      node.connect(f);
-      node = f;
+    // series chain: filters[0] → … → f9 → norm → stereo stage → fade → destination
+    let node: AudioNode = filters[0];
+    for (let i = 1; i < filters.length; i++) {
+      node.connect(filters[i]);
+      node = filters[i];
     }
     node.connect(normGain);
 
@@ -241,7 +273,10 @@ function buildGraph(el: HTMLAudioElement): Graph | null {
     splitter.connect(balL, 0);
     balL.connect(merge, 0, 0);
     splitter.connect(balR, 1);
-    balR.connect(merge, 1, 1);
+    // THE ONE-LINE ROOT-CAUSE FIX: GainNode OUTPUT 0 → merger INPUT 1 (right).
+    // The old call connect(merge, 1, 1) addressed balR's nonexistent output 1 —
+    // IndexSizeError AFTER the element was already sourced = total silence.
+    balR.connect(merge, 0, 1);
     // crossfeed: each side's delayed copy bleeds into the other
     splitter.connect(dL, 0);
     dL.connect(cfL);
@@ -259,6 +294,14 @@ function buildGraph(el: HTMLAudioElement): Graph | null {
 
     merge.connect(fadeGain);
     fadeGain.connect(ctx.destination);
+
+    // The graph is COMPLETE and reaches the output. NOW — and only now — the
+    // point of no return: claim the element and feed the chain.
+    const srcNode = ctx.createMediaElementSource(el);
+    srcNode.connect(filters[0]);
+    claimed = true;
+    sourcedEls.add(el);
+
     // a suspended context silences everything — resume it the moment the
     // element wants to play (autoplay policies suspend fresh contexts)
     const wake = () => {
@@ -268,24 +311,40 @@ function buildGraph(el: HTMLAudioElement): Graph | null {
     ctx.addEventListener("statechange", () => {
       graphLive = ctx.state === "running";
       if (ctx.state === "suspended" && !el.paused) wake();
+      bump(); // the health card's "Audio graph" row follows the live state
     });
     void ctx.resume().catch(() => {});
     graphLive = ctx.state === "running";
     const g: Graph = { ctx, filters, normGain, fadeGain, balL, balR, cfL, cfR, monoL, monoR };
     applyStereoToGraph(g);
+    lastBuildError = "";
     return g;
-  } catch {
+  } catch (e) {
+    lastBuildError = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    // An UNCLAIMED element is genuinely unwired — direct output, audible — and
+    // its dead context is closed. A CLAIMED one (nearly impossible now: nothing
+    // after the source call can throw) keeps its context open so it stays at
+    // least structurally connected.
+    if (ctxRef && !claimed) {
+      try {
+        void ctxRef.close().catch(() => {});
+      } catch {
+        /* nothing to close */
+      }
+    }
     return null;
   }
 }
 
-/** Attach the enhancer to an element. Idempotent; safe to call on every arm. */
+/** Attach the enhancer to an element. Idempotent; safe to call on every arm.
+ *  A build failure BEFORE the element is claimed is retryable — the next
+ *  song's getAudio() builds a fresh context and tries again. Once claimed
+ *  (sourcedEls), attach is a permanent no-op. */
 export function attachEnhancer(el: HTMLAudioElement): void {
   if (typeof window === "undefined" || typeof AudioContext === "undefined") return;
-  if (graphs.has(el) || attachAttempted.has(el)) return;
-  attachAttempted.add(el);
+  if (graphs.has(el) || sourcedEls.has(el)) return;
   const g = buildGraph(el);
-  if (!g) return; // point of no return declined → element stays unwired
+  if (!g) return; // retryable failure — the element stays unwired (audible)
   graphs.set(el, g);
   bump();
 }
@@ -300,6 +359,54 @@ function graphOf(el: HTMLAudioElement | null | undefined): Graph | null {
 /** Whether the Web-Audio graph is actually in the signal path right now. */
 export function isEnhancerLive(): boolean {
   return graphLive;
+}
+
+// ── batch30 diagnostics — the health card's "Audio graph" row + the watchdog ──
+
+export interface EnhancerDiag {
+  /** the ACTIVE element has a Web-Audio graph attached (processed lane) */
+  attached: boolean;
+  /** the attached context is running — audio actually flows to the speakers */
+  running: boolean;
+  /** the attached context is suspended (the player's watchdog recovers this) */
+  suspended: boolean;
+  /** the last graph build threw (the element stays direct + audible) */
+  failed: boolean;
+  /** which lane the active element rides */
+  lane: "processed" | "raw" | "none";
+  /** the recorded build failure, "" when none */
+  lastBuildError: string;
+}
+
+/** Live state of the Web-Audio path — the piece the old health card could not
+ *  see, which is exactly where the total-silence regression hid. */
+export function getEnhancerDiagnostics(): EnhancerDiag {
+  const el = currentEl;
+  const g = el ? graphs.get(el) : undefined;
+  return {
+    attached: !!g,
+    running: !!g && g.ctx.state === "running",
+    suspended: !!g && g.ctx.state === "suspended",
+    failed: lastBuildError !== "",
+    lane: g ? "processed" : el ? "raw" : "none",
+    lastBuildError,
+  };
+}
+
+/**
+ * TRUE only for the one silent-but-playing state no media event exposes: the
+ * ACTIVE element rides the processed lane (graph attached), the element is NOT
+ * paused, yet its context is not running — audio is claimed by a graph that
+ * feeds nothing to the speakers. The player's audibility watchdog polls this
+ * while the direct engine plays; three consecutive seconds fire the rescue
+ * (the same song re-armed on the raw lane — direct, audible, unprocessed).
+ */
+export function enhancerSilentRisk(): boolean {
+  const el = currentEl;
+  if (!el || el.paused) return false;
+  const g = graphs.get(el);
+  if (!g) return false;
+  return g.ctx.state !== "running";
 }
 
 // ── EQ ───────────────────────────────────────────────────────────────────────

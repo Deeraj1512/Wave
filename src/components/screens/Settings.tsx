@@ -40,6 +40,7 @@ import {
   EQ_FREQUENCY_LABELS,
   EQ_PRESET_NAMES,
   enhancerVersion,
+  getEnhancerDiagnostics,
   getEqEnabled,
   getEqState,
   getNormalizeState,
@@ -172,7 +173,10 @@ function HealthRow({ label, value, warn }: { label: string; value: string; warn?
  */
 function PlaybackHealthCard() {
   useSyncExternalStore(subscribeHealth, healthVersion, () => 0);
+  // the Web-Audio graph row follows the enhancer's own store (ctx state changes bump it)
+  useSyncExternalStore(subscribeEnhancer, enhancerVersion, () => 0);
   const h: PlaybackHealth = getPlaybackHealth();
+  const d = getEnhancerDiagnostics();
 
   const engineText =
     h.engine === "direct"
@@ -192,6 +196,20 @@ function PlaybackHealthCard() {
     : h.proxyPort
       ? `Running on port ${h.proxyPort} — EQ + speaker stage active`
       : "Not in use";
+  // BATCH30 — the row the old card lacked, and exactly where the total-silence
+  // bug hid: resolve healthy, proxy running, engine direct… and the Web-Audio
+  // graph feeding nothing to the speakers. Now it shows the graph's real state.
+  const graphText = d.failed
+    ? `Failed — audio plays direct (unprocessed)${d.lastBuildError ? `: ${d.lastBuildError}` : ""}`
+    : d.lane === "raw"
+      ? "Direct output — this song bypasses the EQ stage"
+      : !d.attached
+        ? "Idle — nothing played yet"
+        : d.suspended
+          ? "Suspended — the player auto-recovers within seconds"
+          : d.running
+            ? "Running — EQ, loudness and speaker stage are live"
+            : "Wired — starting";
 
   return (
     <div className="rounded-2xl border border-border bg-surface-2 px-4 py-4">
@@ -207,6 +225,7 @@ function PlaybackHealthCard() {
       <HealthRow label="Engine" value={engineText} />
       <HealthRow label="Stream resolve" value={gateText} warn={h.gateLikely || h.breakerSecs > 0} />
       <HealthRow label="Audio proxy" value={proxyText} warn={h.proxyDegraded} />
+      <HealthRow label="Audio graph" value={graphText} warn={d.failed || d.suspended} />
       {h.lastProblem && <HealthRow label="Status" value={h.lastProblem} warn />}
       {h.chain.length > 0 && (
         <div className="mt-2 border-t border-border pt-2">
