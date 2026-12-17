@@ -9,6 +9,7 @@
  */
 import { STREAM_CHAIN, type InnertubeClient } from "./clients";
 import { player, sessionReady } from "./innertube";
+import { readMigrated } from "../storageMigrate";
 
 export interface ResolvedStream {
   videoId: string;
@@ -143,6 +144,9 @@ export type PreferredCodec = "aac" | "opus";
 export type PreferredQuality = "high" | "saver";
 let preferredCodec: PreferredCodec = "aac";
 let preferredQuality: PreferredQuality = "high";
+/** persisted audio-quality preference — wave.* since Phase 4 (storageMigrate.ts
+ *  migrates the pre-Phase-4 key and readMigrated() keeps the legacy fallback). */
+const QUALITY_KEY = "wave.quality";
 
 const qualityListeners = new Set<() => void>();
 
@@ -158,7 +162,7 @@ export function setPreferredQuality(q: PreferredQuality) {
   if (q === preferredQuality) return;
   preferredQuality = q;
   try {
-    if (typeof window !== "undefined") localStorage.setItem("dhun.quality", q);
+    if (typeof window !== "undefined") localStorage.setItem(QUALITY_KEY, q);
   } catch {
     /* private mode — in-memory only */
   }
@@ -177,7 +181,7 @@ export function subscribeQuality(l: () => void): () => void {
 // hydrate the persisted choice once per session
 if (typeof window !== "undefined") {
   try {
-    const saved = localStorage.getItem("dhun.quality");
+    const saved = readMigrated(QUALITY_KEY); // legacy key (pre-Phase-4) is migrated by storageMigrate
     if (saved === "high" || saved === "saver") preferredQuality = saved;
   } catch {
     /* fresh install */
