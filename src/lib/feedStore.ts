@@ -18,10 +18,23 @@
  *
  * Rebuild triggers (only these): first build of the session, a profile/language
  * change (onboarding re-save), and a manual refreshFeed() — plus the natural
- * full rebuild that happens every time the WebView page (re)loads.
+ * full rebuild that happens every time the WebView page (re)loads. refreshFeed
+ * STAYS exported (Phase 3 override of the audit's H7): pull-to-refresh keeps
+ * working exactly as before.
+ *
+ * Phase 3 (specs 3.2–3.4): the build now allocates every shelf through ONE
+ * cross-shelf exclusion ledger (usedIds) in the fixed order jumpBackIn → quick
+ * picks → heavyRotation → moreLike → madeForYou → discoveryBlend, so no track
+ * can appear in two of those shelves in one snapshot (Listen again is exempt —
+ * it is a recency mirror by definition). The shelf engines live in
+ * shelfEngines.ts; this module orchestrates them, persists the three new
+ * shelf arrays (jumpBack / rotation / moreLike) in the snapshot cache, hashes
+ * the top-8 blended artist weights into the Made-for-you cache key (the shelf
+ * now re-rolls when listening actually changes — H4), alternates the mood-mix
+ * lead language daily between the top TWO taste languages (H5) and scales the
+ * familiar-weave ratio to the listener's familiarity (H8).
  */
 
-import { colorFor } from "./data";
 import {
   recentPlays,
   topArtists,
@@ -30,7 +43,7 @@ import {
   type RecentPlay,
 } from "./history";
 import { personalRadioSeed } from "./tasteEngine/seeds";
-import { tasteWeights } from "./tasteEngine/score";
+import { tasteWeights, topWeighted } from "./tasteEngine/score";
 import { radioApi, searchApi } from "./api";
 import {
   strictLangFilter,
@@ -43,7 +56,21 @@ import {
 import { catalogTracks } from "./catalog";
 import { getProfile, profileVersion, rankedTasteLangs, subscribeProfile } from "./profile";
 import { isArtistTrack } from "./artistCatalog";
+import {
+  discoveryBlend,
+  heavyRotation,
+  jumpBackIn,
+  moreLike,
+  histToTrack,
+  keyOf,
+  uniq,
+} from "./shelfEngines";
 import type { Lang, Track } from "./types";
+
+// Public exports preserved — the three helpers' implementations moved to
+// shelfEngines.ts (Phase 3) so the engines never import feedStore (no cycle),
+// but every existing consumer keeps importing them from here.
+export { histToTrack, keyOf, uniq };
 
 // ── per-tab memory of the last rendered sets → a refresh never repeats them ──
 export const QP_LAST = "wave.qp.last";
@@ -89,38 +116,28 @@ function saveForYouCache(key: string, tracks: Track[]) {
   }
 }
 
-/** History entry → playable Track (duration/plays unknown; cards don't show them).
- *  The language frozen at play time rides along — the strict feed lock reads it. */
-export function histToTrack(h: RecentPlay): Track {
-  return {
-    id: h.id,
-    title: h.title,
-    artist: h.artist,
-    album: "",
-    duration: 0,
-    lang: h.lang as Track["lang"],
-    year: 0,
-    plays: "",
-    colors: colorFor(h.id),
-    cover: h.cover,
-  };
-}
-
-/** Identity key collapses id-swaps (mock id ↔ videoId) of the same song. */
-export function keyOf(t: Track): string {
-  return `${t.title.toLowerCase().trim()}|${(t.artist.split(",")[0] || t.album).toLowerCase().trim()}`;
-}
-
-/** First-wins dedupe by song identity, preserving order; drops empty titles. */
-export function uniq(tracks: Track[]): Track[] {
-  const seen = new Set<string>();
-  return tracks.filter((t) => {
-    if (!t.title) return false;
-    const k = keyOf(t);
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+/**
+ * H4 (Phase 3, spec 3.4): a compact hash of the top-8 artist KEYS + their
+ * blended weights (rounded to 1 decimal) — folded into the Made-for-you cache
+ * key so the shelf re-rolls when actual listening shifts the weights, while
+ * the profile-identity part of the key stays (a profile re-save still re-rolls
+ * it too). No engine data yet (cold start) → empty signature → key unchanged.
+ */
+function listeningSignature(): string {
+  try {
+    const w = tasteWeights();
+    const rows = topWeighted(w.artists, "blended", 8).filter((r) => r.score > 0);
+    if (rows.length === 0) return "";
+    const raw = rows.map((r) => `${r.key}:${r.score.toFixed(1)}`).join("+");
+    let h = 0x811c9dc5; // FNV-1a 32-bit — tiny, deterministic, dependency-free
+    for (let i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(36);
+  } catch {
+    return "";
+  }
 }
 
 /** "812M" → number, for picking the artist's most-played song as the radio seed. */
@@ -172,16 +189,25 @@ function historyLangWeights(plays: RecentPlay[], catalog: Track[]): Map<string, 
 export interface FeedData {
   /** Quick picks (3×3 speed-dial pages) */
   qp: Track[];
-  /** More to explore (paged 4-row lists) — the mood-"All" shelf */
+  /** More to explore (paged 4-row lists) — discoveryBlend's output, with the
+   *  moreLike picks woven through; also the mood-"All" shelf */
   fresh: Track[];
   /** Made for you: undefined = not built yet, null = no onboarding profile,
    *  array = built (possibly empty). */
   forYou: Track[] | null | undefined;
+  /** Jump back in — recency×taste ranked replays, time-of-day aware (Phase 3) */
+  jumpBack: Track[];
+  /** Heavy rotation — longterm-weighted artists, round-robin interleave (Phase 3) */
+  rotation: Track[];
+  /** More like [top momentum artist] — woven into fresh, no separate shelf (Phase 3) */
+  moreLike: Track[];
   /** Listen again — frozen at build time, NEVER updates on play */
   leftOff: Track[];
   /** personal-radio seed song (Quick picks' anchor) */
   seedInfo: RecentPlay | null;
-  /** taste-language ranking (mood mixes prefix their queries with tasteLangs[0]) */
+  /** taste-language ranking. The top TWO entries alternate daily as the
+   *  mood-mix lead language (H5) — mood mixes prefix their queries with
+   *  tasteLangs[0], which this alternation rotates. */
   tasteLangs: Lang[];
   /** the SELECTED-language catalog slice — mood mixes draw from here */
   discStrict: Track[];
@@ -217,7 +243,8 @@ export function getFeed(): FeedData | null {
   return current;
 }
 
-// hydrate last session's sets instantly (client only; SSR sees null)
+// hydrate last session's sets instantly (client only; SSR sees null).
+// Hydration tolerates old snapshots: the Phase 3 shelf arrays default to [].
 if (typeof window !== "undefined") {
   try {
     const raw = JSON.parse(localStorage.getItem(CACHE_KEY) ?? "null") as Partial<FeedData> | null;
@@ -226,6 +253,9 @@ if (typeof window !== "undefined") {
         qp: raw.qp,
         fresh: raw.fresh,
         forYou: raw.forYou ?? null,
+        jumpBack: Array.isArray(raw.jumpBack) ? raw.jumpBack : [],
+        rotation: Array.isArray(raw.rotation) ? raw.rotation : [],
+        moreLike: Array.isArray(raw.moreLike) ? raw.moreLike : [],
         leftOff: raw.leftOff ?? [],
         seedInfo: raw.seedInfo ?? null,
         tasteLangs: raw.tasteLangs ?? [],
@@ -248,6 +278,9 @@ function persist(d: FeedData) {
         qp: d.qp,
         fresh: d.fresh,
         forYou: d.forYou ?? null,
+        jumpBack: d.jumpBack,
+        rotation: d.rotation,
+        moreLike: d.moreLike,
         leftOff: d.leftOff,
         seedInfo: d.seedInfo,
         tasteLangs: d.tasteLangs,
@@ -271,7 +304,8 @@ export function ensureFeedBuilt(): void {
   void buildFeed();
 }
 
-/** Manual rebuild (never fired by playback). Overlaps are collapsed. */
+/** Manual rebuild (never fired by playback). Overlaps are collapsed.
+ *  KEPT EXPORTED (Phase 3 override of H7) — pull-to-refresh calls this. */
 export function refreshFeed(): void {
   void buildFeed();
 }
@@ -308,15 +342,43 @@ async function buildFeed(): Promise<void> {
         : Promise.resolve([] as Track[]),
     ]);
     const discStrict = strictLangFilter(discPool, feedL);
+    // videoId → catalog row — heavy rotation borrows real covers/langs from it
+    const catalogById = new Map(discPool.map((t) => [t.id, t] as const));
 
+    // ── taste languages. H5 (Phase 3): the engine's langWeights already rank
+    // them (historyLangWeights prefers the engine map); the top TWO now
+    // alternate DAILY as the mood-mix lead language, so mixes ride Telugu one
+    // day and Tamil the next instead of always the #1 language. Applied to the
+    // snapshot's ordering — mood mixes keep reading tasteLangs[0].
     const tasteLangs = rankedTasteLangs(historyLangWeights(recentPlays(40), discPool));
+    const daySeed = Math.floor(Date.now() / 864e5);
+    if (tasteLangs.length >= 2 && daySeed % 2 === 1) {
+      const first = tasteLangs[0];
+      tasteLangs[0] = tasteLangs[1];
+      tasteLangs[1] = first;
+    }
 
-    // ── Listen again — frozen at build time ──────────────────────────────────
+    // ── Listen again — frozen at build time. EXEMPT from the ledger: it is a
+    // recency mirror by definition (Phase 3, spec 3.3).
     const leftOff = recentPlays(10).map(histToTrack);
 
-    // ── Quick picks: replays + personal radio + a few discoveries ────────────
-    const replays = strictLangFilter(uniq(recentPlays(24).map(histToTrack)), feedL).slice(0, 12);
-    const takenIds = new Set(replays.map((t) => t.id));
+    // ── the ONE cross-shelf exclusion ledger (Phase 3, spec 3.3). Allocation
+    // order: jumpBackIn → quick picks → heavyRotation → moreLike →
+    // madeForYou → discoveryBlend. Each engine skips used ids and registers
+    // its picks, so no track lands in two shelves of this snapshot.
+    const usedIds = new Set<string>();
+
+    // 1) Jump back in — recency×taste ranked, time-of-day boosted, frozen here
+    const jumpBack = jumpBackIn(8, usedIds);
+
+    // 2) Quick picks: replays (MINUS the ids jump back in took — the replay
+    //    leg must not double-serve them) + personal radio + a few discoveries
+    const jumpBackIds = new Set(jumpBack.map((t) => t.id));
+    const replays = strictLangFilter(
+      uniq(recentPlays(24).filter((r) => !jumpBackIds.has(r.id)).map(histToTrack)),
+      feedL
+    ).slice(0, 12);
+    const takenIds = new Set<string>([...usedIds, ...replays.map((t) => t.id)]);
     const radioTracks = strictLangFilter(uniq(radioPool.filter((t) => !takenIds.has(t.id))), feedL).slice(0, 24);
     for (const t of radioTracks) takenIds.add(t.id);
     const extraPool = discStrict.filter((t) => !takenIds.has(t.id));
@@ -329,27 +391,28 @@ async function buildFeed(): Promise<void> {
     if (mix.length < 63) mix = seededShuffle(uniq([...mix, ...extraPool]), rnd).slice(0, 63);
     const fam = familiarSet();
     const isFam = (t: Track) => fam.has(t.artist.split(",")[0].trim().toLowerCase());
-    const qp = familiarWeave(mix.filter(isFam), mix.filter((t) => !isFam(t)), 63); // seven 3×3 pages
+    // H8 (Phase 3): the weave ratio follows the listener's familiarity — a
+    // cold start (fewer than 6 distinct familiar artists) weaves 1:1 so the
+    // thin familiar pool cannot crowd out discovery; a heavy listener (more
+    // than 20) gets 3 familiar per discovery. Everyone else: the classic 2.
+    const familiarRatio = fam.size < 6 ? 1 : fam.size > 20 ? 3 : 2;
+    const qp = familiarWeave(mix.filter(isFam), mix.filter((t) => !isFam(t)), 63, { familiarRatio }); // seven 3×3 pages
     saveIds(QP_LAST, qp);
+    for (const t of qp) usedIds.add(t.id);
 
-    // ── More to explore: another re-roll, disjoint from Quick picks ──────────
-    const exclude = new Set([...lastIds(QP_LAST), ...lastIds(FRESH_LAST)]);
-    const radioPart = seededShuffle(uniq(strictLangFilter(radioPool, feedL)).filter((t) => !exclude.has(t.id)), rnd);
-    const radioIds = new Set(radioPart.map((t) => t.id));
-    const discPart = seededShuffle(discStrict.filter((t) => !exclude.has(t.id) && !radioIds.has(t.id)), rnd);
-    let freshMix = seededShuffle(uniq(radioPart.length > 0 ? [...radioPart.slice(0, 10), ...discPart.slice(0, 18)] : discPart), rnd);
-    if (freshMix.length < 28) {
-      const ids = new Set(freshMix.map((t) => t.id));
-      freshMix = [...freshMix, ...seededShuffle(discStrict.filter((t) => !ids.has(t.id)), rnd)];
-    }
-    const fresh = freshMix.slice(0, 28); // 7 swipe pages × 4 rows
-    saveIds(FRESH_LAST, fresh);
+    // 3) Heavy rotation — longterm-weighted artists, round-robin interleave
+    const rotation = heavyRotation(12, usedIds, catalogById);
 
-    // ── Made for you (async — lands in a second swap if it finishes later) ───
+    // 4) More like [top momentum artist] — the picks weave into discovery
+    const moreLikePicks = await moreLike(12, usedIds, feedL);
+
     const d: FeedData = {
       qp,
-      fresh,
+      fresh: [], // discoveryBlend fills this at allocation step 6, below
       forYou: p && !p.skipped && p.artists.length > 0 ? undefined : null,
+      jumpBack,
+      rotation,
+      moreLike: moreLikePicks,
       leftOff,
       seedInfo,
       tasteLangs,
@@ -359,12 +422,26 @@ async function buildFeed(): Promise<void> {
       builtAt: Date.now(),
     };
 
+    // 5) Made for you (async — the shelves swap ONCE with everything; the
+    //    cache-hydrated For-you stays visible meanwhile). Also ledgered.
     if (d.forYou === undefined) {
-      // build For-you inline (it needs its own searches); the shelves swap ONCE
-      // with everything — the cache-hydrated For-you stays visible meanwhile.
-      const built = await buildForYou(p!, rnd);
+      const built = await buildForYou(p!, rnd, usedIds);
       d.forYou = built;
     }
+
+    // 6) More to explore — discoveryBlend: the re-sourced pool + fresh radio,
+    //    taste-ranked, artist-diverse, disjoint from every shelf above; the
+    //    moreLike picks weave through it (no separate section).
+    d.fresh = discoveryBlend(28, {
+      pool: discStrict,
+      radio: radioPool,
+      feedL,
+      taste: tasteLangs,
+      used: usedIds,
+      featured: moreLikePicks,
+      excludeIds: new Set([...lastIds(QP_LAST), ...lastIds(FRESH_LAST)]),
+    });
+    saveIds(FRESH_LAST, d.fresh);
 
     current = d;
     persist(d);
@@ -377,10 +454,13 @@ async function buildFeed(): Promise<void> {
 /** The onboarding-promise shelf: songs BY the picked artists, in pick order. */
 async function buildForYou(
   p: NonNullable<ReturnType<typeof getProfile>>,
-  rnd: () => number
+  rnd: () => number,
+  used?: Set<string>
 ): Promise<Track[] | null> {
+  // H4: the cache key now carries the listening signature too — real listening
+  // changes re-roll the shelf; a profile re-save still re-rolls it as well.
+  const cacheKey = `${p.name}|${p.artists.map((a) => a.name).join("+")}|${p.langs.join("+")}|${listeningSignature()}`;
   try {
-    const cacheKey = `${p.name}|${p.artists.map((a) => a.name).join("+")}|${p.langs.join("+")}`;
     const played = new Set(topArtists(12).map((a) => a.trim().toLowerCase()));
     const cast = rotateBy(
       p.artists
@@ -422,20 +502,24 @@ async function buildForYou(
     const groups = built.map((b) => seededShuffle(b.group, rnd));
     const pool = roundRobin(groups, { take: 40 });
     const locked = strictLangFilter(pool, p.langs);
+    // ledger (Phase 3): what the earlier shelves already serve is skipped here;
+    // a thin pool would rather repeat than leave the shelf empty.
+    const unused = locked.filter((t) => !used?.has(t.id));
     const lastFy = lastIds(FORYOU_LAST);
-    let picks = locked.filter((t) => !lastFy.has(t.id));
-    if (picks.length < 16) picks = locked; // thin pool → a repeat beats an empty shelf
+    let picks = unused.filter((t) => !lastFy.has(t.id));
+    if (picks.length < 16) picks = unused; // thin pool → a repeat beats an empty shelf
+    if (picks.length === 0) picks = locked; // every candidate already served this build
     picks = picks.slice(0, 28); // 7 swipe pages × 4 rows
     if (picks.length > 0) {
       saveIds(FORYOU_LAST, picks);
       saveForYouCache(cacheKey, picks);
+      if (used) for (const t of picks) used.add(t.id);
       return picks;
     }
     // nothing new AND nothing cached → the cached shelf stays if there is one
     return readForYouCache(cacheKey) ?? [];
   } catch {
     // failed build → keep the last successful set on screen ("comes and gone" fix)
-    const cacheKey = `${p.name}|${p.artists.map((a) => a.name).join("+")}|${p.langs.join("+")}`;
     return readForYouCache(cacheKey);
   }
 }

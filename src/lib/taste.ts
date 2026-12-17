@@ -224,16 +224,27 @@ export function roundRobin<T>(groups: T[][], opts: { take?: number } = {}): T[] 
 
 /**
  * Ongoing taste: weave familiar-artist songs (profile picks ∪ most-played)
- * through a shuffled pool — two familiar for every one unfamiliar — so Quick
- * picks always lead with the artists the user actually chose/plays, while
- * discoveries keep trickling in. Empty familiar list = pool unchanged.
+ * through a shuffled pool — by default TWO familiar for every one unfamiliar —
+ * so Quick picks always lead with the artists the user actually chose/plays,
+ * while discoveries keep trickling in. The ratio follows the listener (Phase 3,
+ * spec 3.4, fixes H8): `opts.familiarRatio` lets the caller pass 1 on cold
+ * starts (fewer than 6 distinct familiar artists — discovery must not be
+ * crowded out by a thin familiar pool) or 3 for heavy listeners (more than 20
+ * — the familiar supply can carry a richer weave). Empty familiar list = pool
+ * unchanged.
  */
-export function familiarWeave<T extends { artist: string }>(fam: T[], rest: T[], take: number): T[] {
+export function familiarWeave<T extends { artist: string }>(
+  fam: T[],
+  rest: T[],
+  take: number,
+  opts: { familiarRatio?: number } = {}
+): T[] {
+  const ratio = Math.max(1, Math.floor(opts.familiarRatio ?? 2));
   const out: T[] = [];
   let fi = 0;
   let ri = 0;
   while (out.length < take && (fi < fam.length || ri < rest.length)) {
-    for (let k = 0; k < 2 && fi < fam.length && out.length < take; k++) out.push(fam[fi++]);
+    for (let k = 0; k < ratio && fi < fam.length && out.length < take; k++) out.push(fam[fi++]);
     if (ri < rest.length && out.length < take) out.push(rest[ri++]);
     if (fi >= fam.length) while (ri < rest.length && out.length < take) out.push(rest[ri++]); // drain when fam runs dry
   }

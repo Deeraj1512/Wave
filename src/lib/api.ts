@@ -764,11 +764,62 @@ function exploreLangGuard(t: ApiTrack, lang: Lang): boolean {
   }
 }
 
+// ── Explore session cache (Phase 3, spec 3.1) — cache-SHARING only ──────────
+// The catalog's discovery pool may borrow chart rows from an explore feed the
+// EXPLORE SCREEN itself already fetched. This module never fetches explore for
+// home: the cache is written as a side effect of the screen's own successful
+// exploreApi call and read via cachedExploreFeed() (memory → sessionStorage,
+// so the next app-open can still borrow the last fetched feed).
+
+const EXPLORE_CACHE_KEY = "wave.explore.cache.v1";
+/** A sessionStorage-revived cache older than this is dropped (charts rotate). */
+const EXPLORE_CACHE_TTL_MS = 2 * 86_400_000;
+/** Rows persisted per language — the consumer takes at most 10. */
+const EXPLORE_CACHE_PER_LANG = 12;
+
+let exploreCache: ExploreFeed | null = null;
+
+function rememberExplore(feed: ExploreFeed): void {
+  exploreCache = feed;
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    const slim: Record<string, Track[]> = {};
+    for (const lang of Object.keys(feed.charts)) slim[lang] = feed.charts[lang].slice(0, EXPLORE_CACHE_PER_LANG);
+    sessionStorage.setItem(EXPLORE_CACHE_KEY, JSON.stringify({ at: Date.now(), charts: slim }));
+  } catch {
+    /* private mode / quota — the in-memory copy still serves this session */
+  }
+}
+
+/**
+ * The Explore screen's last feed, when one is cached — the discovery pool
+ * reuses its chart rows WITHOUT triggering any fetch. Reads the in-memory
+ * cache first, then revives the sessionStorage copy (bounded by a 2-day TTL;
+ * only the chart buckets persist — the week buckets are explore-only).
+ */
+export function cachedExploreFeed(): ExploreFeed | null {
+  if (exploreCache) return exploreCache;
+  if (typeof window === "undefined" || typeof sessionStorage === "undefined") return null;
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(EXPLORE_CACHE_KEY) ?? "null") as
+      | { at: number; charts: Record<string, Track[]> }
+      | null;
+    if (raw && typeof raw.at === "number" && Date.now() - raw.at < EXPLORE_CACHE_TTL_MS && raw.charts) {
+      exploreCache = { charts: raw.charts, fresh: {} };
+      return exploreCache;
+    }
+  } catch {
+    /* corrupt cache = no cache */
+  }
+  return null;
+}
+
 /**
  * The Explore screen's whole feed, one call. WEB: /api/explore (the explore
  * engines run server-side). NATIVE (APK): the same engines run in-process.
  * Language purity: chart rows keep YouTube Charts' rank order; fresh rows are
  * the dated (≤3 weeks) uploads for that language, grouped into week buckets.
+ * Successful feeds are remembered for cache-sharing (see cachedExploreFeed).
  */
 export async function exploreApi(langs: Lang[], signal?: AbortSignal): Promise<ExploreFeed> {
   const langsValid = langs.filter((l, i) => langs.indexOf(l) === i).slice(0, 8);
@@ -791,10 +842,14 @@ export async function exploreApi(langs: Lang[], signal?: AbortSignal): Promise<E
   if (IS_NATIVE) {
     const { exploreData } = await import("./yt/explore");
     const d = await exploreData(langsValid, { signal });
-    return pack({ charts: d.charts as Record<string, ApiTrack[]>, fresh: d.fresh as Record<string, ApiTrack[][]> });
+    const feed = pack({ charts: d.charts as Record<string, ApiTrack[]>, fresh: d.fresh as Record<string, ApiTrack[][]> });
+    rememberExplore(feed);
+    return feed;
   }
   const res = await fetch(`/api/explore?langs=${encodeURIComponent(langsValid.join(","))}`, { signal });
   if (!res.ok) throw new Error(`explore ${res.status}`);
   const d = (await res.json()) as { charts: Record<string, ApiTrack[]>; fresh: Record<string, ApiTrack[][]> };
-  return pack(d);
+  const feed = pack(d);
+  rememberExplore(feed);
+  return feed;
 }
