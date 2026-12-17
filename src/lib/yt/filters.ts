@@ -36,6 +36,12 @@ export const RULES = {
   MIN_SEC_OFFICIAL: 30,
   MAX_SEC: 1200,
   MIN_UGC_VIEWS: 100_000,
+  /** Phase 2 (spec 2.6) — radio-path rescue floor: a "video"-kind row shorter
+   *  than MIN_SEC may still enter at tier 3 when it carries at least this many
+   *  views. Used ONLY via classify opts in the radio path — never in search. */
+  MIN_VIDEO_VIEWS: 10_000,
+  /** the matching minimum duration for the radio rescue (spec: >= 45s). */
+  RADIO_VIDEO_MIN_SEC: 45,
 };
 
 /** Junk that rejects a row NO MATTER where it appears — genuine spam shapes. */
@@ -175,10 +181,15 @@ export interface SearchTrack {
   textCap?: number;
 }
 
-/** Classify one parsed search item. Returns tier 0 with dropReason when rejected. */
+/** Classify one parsed search item. Returns tier 0 with dropReason when rejected.
+ *  opts.softJunk — search-UI demote path (tail junk on official rows survives, ranked lower)
+ *  opts.radio    — radio-path relaxations ONLY (Phase 2.6): a "video"-kind row of
+ *                  45s+ with a non-junk title and views >= RULES.MIN_VIDEO_VIEWS
+ *                  enters at tier 3 instead of the too-short drop. The search path
+ *                  must never pass this — short videos stay rejected there. */
 export function classify(
   t: Omit<SearchTrack, "tier" | "dropReason">,
-  opts?: { softJunk?: boolean }
+  opts?: { softJunk?: boolean; radio?: boolean }
 ): SearchTrack {
   if (t.kind === "other") return { ...t, tier: 0, dropReason: "not-a-track" };
   // Artist slot is junk-checked too: podcast episodes arrive as
@@ -186,11 +197,20 @@ export function classify(
   let jm = junkMatch(t.title);
   if (!jm && t.artist && !t.artist.includes(",")) jm = junkMatch(t.artist);
   if (jm) {
-    // SOFT path (search UI only): tail junk on an official source is demoted, not deleted
+    // SOFT path (search UI + radio): tail junk on an official source is demoted, not deleted —
+    // "Butta Bomma - Full Video Song" IS the official upload. Pure UGC junk still deletes.
     if (opts?.softJunk && jm.level === "tail" && (t.kind === "song" || t.omv)) {
       return { ...t, tier: t.kind === "song" ? 1 : 2, demoted: true };
     }
     return { ...t, tier: 0, dropReason: "junk-title" };
+  }
+  // RADIO-path rescue (Phase 2.6): the album-presence heuristic's penalty is
+  // relaxed — an official-looking video row (no album segment in the byline →
+  // "video") of 45s+ with real views enters at tier 3 instead of being dropped
+  // by the 60s floor. Never active in the search path.
+  if (opts?.radio && t.kind === "video" && t.durationSec >= RULES.RADIO_VIDEO_MIN_SEC && t.views >= RULES.MIN_VIDEO_VIEWS) {
+    if (t.durationSec > RULES.MAX_SEC) return { ...t, tier: 0, dropReason: "too-long" };
+    return { ...t, tier: 3 };
   }
   const min = t.kind === "song" ? RULES.MIN_SEC_OFFICIAL : RULES.MIN_SEC;
   if (t.durationSec > 0 && t.durationSec < min) return { ...t, tier: 0, dropReason: "too-short" };

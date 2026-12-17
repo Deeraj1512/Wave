@@ -56,6 +56,38 @@ function panelThumb(item: any): string | undefined {
   return url.replace(/=w\d+-h\d+/, "=w544-h544");
 }
 
+/**
+ * Explicit OMV/ATV signal in the panel renderer (Phase 2, spec 2.6): the
+ * watchEndpoint's musicVideoType is authoritative when present, and overlay
+ * badge text ("Video" vs "Song" indicators) backs it up. null = fall back to
+ * the album-presence heuristic (unchanged).
+ */
+function panelKindSignal(item: any): { kind: "song" | "video"; omv?: boolean } | null {
+  const mvt = item?.navigationEndpoint?.watchEndpoint?.musicVideoType ?? item?.musicVideoType;
+  if (mvt === "MUSIC_VIDEO_TYPE_ATV") return { kind: "song" };
+  if (mvt === "MUSIC_VIDEO_TYPE_OMV" || mvt === "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC_VIDEO") return { kind: "video", omv: true };
+  // badge/overlay text scan (shallow, string-valued leaves only): "Video"/"Song"
+  // indicators ride in overlay + badge renderers
+  const texts: string[] = [];
+  const scan = (node: unknown, depth: number): void => {
+    if (!node || typeof node !== "object" || depth > 3) return;
+    for (const v of Object.values(node as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        if (v === "Video" || v === "Song" || /^(?:Official\s+)?(?:Music\s+)?Video$/i.test(v)) texts.push(v);
+      } else if (v && typeof v === "object") scan(v, depth + 1);
+    }
+  };
+  try {
+    scan(item?.overlay, 0);
+    scan(item?.badges, 0);
+  } catch {
+    /* badge shapes drift — the heuristic below still applies */
+  }
+  if (texts.some((t) => /video/i.test(t))) return { kind: "video", omv: true };
+  if (texts.some((t) => /song/i.test(t))) return { kind: "song" };
+  return null;
+}
+
 function panelToTrack(item: any): SearchTrack | null {
   const videoId = item?.navigationEndpoint?.watchEndpoint?.videoId ?? item?.videoId;
   if (!videoId) return null;
@@ -72,8 +104,18 @@ function panelToTrack(item: any): SearchTrack | null {
   const views = parseViews(byline);
 
   // Radio items rarely expose musicVideoType; album presence ⇒ official catalog entry.
-  const kind = album ? "song" : "video";
-  const classified = classify({ videoId, title, artist, album, durationSec, views, kind, thumb: panelThumb(item) });
+  // Phase 2 (2.6): an explicit OMV/ATV signal (musicVideoType / badges) wins when
+  // present; the heuristic keeps answering otherwise.
+  const explicit = panelKindSignal(item);
+  const kind = explicit ? explicit.kind : album ? "song" : "video";
+  const classified = classify(
+    { videoId, title, artist, album, durationSec, views, kind, thumb: panelThumb(item), omv: explicit?.omv },
+    // Phase 2 (2.6): the radio path runs SOFT on junk (official rows with promo
+    // tails are DEMOTED into the pool, UGC junk still deleted) and rescues
+    // 45s+ video rows with real views at tier 3. Client-side, relateBlock/
+    // capArtists tolerate demoted rows with no special handling.
+    { softJunk: true, radio: true }
+  );
   return classified;
 }
 
