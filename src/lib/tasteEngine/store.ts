@@ -15,8 +15,9 @@
  * scoped. Retention prunes events older than 180 days and caps the store at
  * 20,000 rows on open; long-term taste survives because aggregates are
  * recomputed from the surviving events on a schedule and the weight table
- * itself is persisted (score.ts). One legacy migration converts the old
- * dhun.history.v1 play list into synthetic play_start events (plus
+ * itself is persisted (score.ts). One legacy migration converts the app's
+ * pre-Phase-4 localStorage history list (now mirrored under wave.history.v1
+ * by storageMigrate.ts) into synthetic play_start events (plus
  * play_complete when a song demonstrably repeated) exactly once, guarded by
  * the wave.taste.migrated.v1 flag. This module NEVER throws: every IndexedDB
  * interaction is wrapped and any failure collapses silently into the
@@ -24,6 +25,7 @@
  */
 
 import type { Lang } from "../types";
+import { readMigrated } from "../storageMigrate";
 
 // ── event model (THE CONTRACT) ────────────────────────────────────────────────
 
@@ -71,7 +73,9 @@ const DB_NAME = "wave.taste.v1";
 const DB_VERSION = 1;
 const EVENT_STORE = "events";
 const MIGRATED_KEY = "wave.taste.migrated.v1";
-const LEGACY_HISTORY_KEY = "dhun.history.v1";
+/** The app's canonical history list. storageMigrate.ts guarantees this key
+ *  carries the pre-Phase-4 values (copy pass + one-release-cycle fallback). */
+const HISTORY_KEY = "wave.history.v1";
 
 /** In-memory ring buffer for environments without IndexedDB (spec: last 2,000). */
 const RING_CAP = 2_000;
@@ -143,7 +147,7 @@ async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStor
   }
 }
 
-// ── legacy migration (dhun.history.v1 → play_start events, once ever) ────────
+// ── legacy migration (old history list → play_start events, once ever) ───────
 
 interface LegacyEntry {
   id: string;
@@ -156,7 +160,7 @@ interface LegacyEntry {
 
 function legacyEvents(): TasteEvent[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(LEGACY_HISTORY_KEY) ?? "null") as LegacyEntry[] | null;
+    const raw = JSON.parse(readMigrated(HISTORY_KEY) ?? "null") as LegacyEntry[] | null;
     if (!Array.isArray(raw)) return [];
     const out: TasteEvent[] = [];
     for (const e of raw) {
@@ -322,6 +326,81 @@ export function writeEvent(e: TasteEvent): void {
 /** Snapshot of every known event (oldest-last). Caller must not mutate. */
 export function getAllEvents(): TasteEvent[] {
   return mem;
+}
+
+// ── id alias table (W7: mock id → resolved videoId, no backfill) ─────────────
+
+/**
+ * A mock catalog id (t01-style) can resolve to its real videoId mid-track
+ * (player.loadAndPlay's originals-only search). Every event AFTER the swap
+ * already carries the resolved id (the queue row is swapped before playback
+ * fires); the alias lets the EARLIER mock-id events fold into the SAME weight
+ * row instead of splitting identity across two keys. One line per swap,
+ * persisted to localStorage (the event log itself stays append-only per the
+ * contract), bounded at 250 entries, and resolved transitively at lookup.
+ * Corrupt tables are ignored, private mode degrades to the in-memory map,
+ * and every path is guarded — nothing here ever throws.
+ */
+const ALIAS_KEY = "wave.taste.aliases.v1";
+const ALIAS_CAP = 250;
+const aliasMap = new Map<string, string>();
+let aliasLoaded = false;
+
+function loadAliases(): void {
+  if (aliasLoaded || typeof window === "undefined") return;
+  aliasLoaded = true;
+  try {
+    const raw = JSON.parse(localStorage.getItem(ALIAS_KEY) ?? "null") as Record<string, string> | null;
+    if (raw && typeof raw === "object") {
+      for (const [from, to] of Object.entries(raw)) {
+        if (typeof from === "string" && typeof to === "string" && from !== to) aliasMap.set(from, to);
+      }
+    }
+  } catch {
+    /* corrupt alias table — ignored; those ids simply stay split, never crash */
+  }
+}
+
+function persistAliases(): void {
+  try {
+    // bounded, oldest-inserted-first (Map keeps insertion order)
+    let excess = aliasMap.size - ALIAS_CAP;
+    if (excess > 0) {
+      for (const k of aliasMap.keys()) {
+        if (excess-- <= 0) break;
+        aliasMap.delete(k);
+      }
+    }
+    localStorage.setItem(ALIAS_KEY, JSON.stringify(Object.fromEntries(aliasMap)));
+  } catch {
+    /* private mode / quota — in-memory aliases still fold this session */
+  }
+}
+
+/** Register mockId → resolvedId (written once, at swap time). Never throws. */
+export function writeAlias(fromId: string, toId: string): void {
+  try {
+    if (!fromId || !toId || fromId === toId) return;
+    loadAliases();
+    if (aliasMap.get(fromId) === toId) return;
+    aliasMap.set(fromId, toId);
+    persistAliases();
+    version++; // weights must re-fold with the merged identity on the next read
+  } catch {
+    /* taste must never disturb playback */
+  }
+}
+
+/** Resolve an id through the alias chain (hops bounded); unknown ids pass through. */
+export function aliasKey(id: string): string {
+  loadAliases();
+  let cur = id;
+  for (let hops = 0; hops < 5; hops++) {
+    const next = aliasMap.get(cur);
+    if (!next) return cur;
+    cur = next;
+  }
+  return cur;
 }
 
 /** Bumped by every mutation (write / migrate / retention) — score.ts's dirty flag. */

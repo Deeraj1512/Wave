@@ -23,7 +23,7 @@ import type { Track } from "../types";
 import { profileArtists } from "../profile";
 import { recentPlays, type RecentPlay } from "../history";
 import { combine, tasteWeights, topWeighted, type TasteWeights, type WeightRow } from "./score";
-import { fold } from "./store";
+import { fold, aliasKey } from "./store";
 
 /** a real YouTube videoId — mock catalog ids ("t01"-style) can't seed a radio */
 const VIDEO_ID_RE = /^[\w-]{11}$/;
@@ -60,7 +60,7 @@ export function buildSeedPool(current: Track, weights: TasteWeights, opts?: { ma
   const usedArtists = new Set<string>(curArtistKey ? [curArtistKey] : []);
   // language caps: the current's language is unconstrained (it IS the block's
   // language); every OTHER language may contribute at most one affinity seed
-  const curLang = current.lang ?? weights.tracks.get(current.id)?.lang ?? undefined;
+  const curLang = current.lang ?? weights.tracks.get(aliasKey(current.id))?.lang ?? undefined;
   const otherLangUsed = new Set<string>();
   const langAllowed = (lang?: string): boolean => {
     if (!lang) return true; // unknown language — allowed, capped by nothing
@@ -149,7 +149,7 @@ export function personalRadioSeed(): RecentPlay | null {
     const w = tasteWeights();
     if (w && w.tracks.size > 0) {
       const score = (id: string): number => {
-        const row = w.tracks.get(id);
+        const row = w.tracks.get(aliasKey(id));
         return row ? combine(row, "blended") : 0;
       };
       const best = [...plays].sort((a, b) => score(b.id) - score(a.id) || b.at - a.at)[0];

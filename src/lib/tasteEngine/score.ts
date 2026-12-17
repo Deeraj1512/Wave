@@ -19,7 +19,7 @@
  * job, see queueVariety.ts).
  */
 
-import { ensureLoaded, eventsVersion, getAllEvents, type TasteEvent } from "./store";
+import { ensureLoaded, eventsVersion, getAllEvents, aliasKey, type TasteEvent } from "./store";
 
 // ── THE CONTRACT: base weights + half-lives ──────────────────────────────────
 
@@ -125,15 +125,18 @@ function aggregate(events: TasteEvent[], now: number): TasteWeights {
     const wM = decay(base, ageDays, HALF_LIFE_DAYS.momentum);
     const wL = decay(base, ageDays, HALF_LIFE_DAYS.longterm);
 
-    // track row: EVERY scored event attaches to the track (skips included)
+    // track row: EVERY scored event attaches to the track (skips included).
+    // W7: mock-id events fold into the resolved videoId's row via the alias
+    // table, so a mid-track id swap never splits a song's taste identity.
     if (e.videoId) {
-      const row = tracks.get(e.videoId);
+      const trackKey = aliasKey(e.videoId);
+      const row = tracks.get(trackKey);
       if (row) {
         row.momentum += wM;
         row.longterm += wL;
       } else {
-        tracks.set(e.videoId, {
-          key: e.videoId,
+        tracks.set(trackKey, {
+          key: trackKey,
           momentum: wM,
           longterm: wL,
           lang: e.lang,
