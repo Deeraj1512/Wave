@@ -26,7 +26,7 @@ import type { Lang, Track } from "./types";
 import { colorFor } from "./data";
 import { recentPlays, type RecentPlay } from "./history";
 import { combine, tasteWeights, topWeighted, type TasteWeights, type WeightRow } from "./tasteEngine/score";
-import { fold } from "./tasteEngine/store";
+import { fold, aliasKey } from "./tasteEngine/store";
 import { profileArtists } from "./profile";
 import { roundRobin, strictLangFilter, tasteOrder } from "./taste";
 import { searchApi } from "./api";
@@ -76,9 +76,11 @@ function playsToNum(p: string): number {
   return (parseFloat(m[1]) || 0) * mult;
 }
 
-/** Blended track weight of one id — 0 when the engine has no row for it. */
+/** Blended track weight of one id — 0 when the engine has no row for it.
+ *  W7: ids resolve through the alias table first, so a mock id that was later
+ *  resolved to its real videoId still finds the merged weight row. */
 function blendedTrackWeight(weights: TasteWeights | null, id: string): number {
-  const row = weights?.tracks.get(id);
+  const row = weights?.tracks.get(aliasKey(id));
   return row ? combine(row, "blended") : 0;
 }
 
