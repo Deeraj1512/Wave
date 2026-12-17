@@ -3,13 +3,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Lang, Track } from "./types";
 import { audioUrlFor, radioApi, searchApi, IS_NATIVE, resolveNativeAudio, invalidateNativeAudio, browserSupportsOpus } from "./api";
-import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState, getNativeAudioProxy, type NativeQueueItem } from "./nativeBackground";
+import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState } from "./nativeBackground";
 import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
-import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
-import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn, enhancerSilentRisk } from "./audioEnhancer";
+import { setPreferredCodec, getPreferredQuality } from "./yt/resolve";
+import { registerAudioElement, setStreamInfo, fadeIn } from "./audioEnhancer";
 import { baseTitle, capArtists, relateBlock } from "./queueBlock";
 import * as ytEmbed from "./ytEmbed";
 import { getDownloadedAudio } from "./downloads";
@@ -28,34 +28,6 @@ import {
 /** a real YouTube videoId: exactly 11 url-safe chars (mock catalog ids are "t01"-style) */
 const VIDEO_ID_RE = /^[\w-]{11}$/;
 const JUNK_RE = /\bremix\b|\bmashup\b|\binstrumental\b|\bkaraoke\b|\bcover\b|\bslowed\b|\breverb\b|\bsped\s?up\b|\b8d\b|\bnightcore\b|\bjukebox\b|\blofi\b/i;
-
-/**
- * A task the page can STILL run in the background. Chromium freezes setTimeout/
- * setInterval for hidden pages (and a stopped activity freezes them harder),
- * which is exactly where Wave lives while music plays: the old setTimeout(0)
- * deferral between "queue moved to the next song" and "load it" never fired
- * with the screen off — the current song ended and the NEXT ONE NEVER STARTED
- * (the user's gym report). MessageChannel macrotasks keep flowing in the
- * background, so everything on the playback critical path uses this instead
- * of timers. With a delay, it degrades to setTimeout (best-effort) — delays
- * are conveniences; the timer-free paths (events, microtasks) do the real work.
- */
-function backgroundSafeTask(fn: () => void, delayMs?: number): void {
-  if (delayMs && delayMs > 0) {
-    setTimeout(fn, delayMs);
-    return;
-  }
-  try {
-    const ch = new MessageChannel();
-    ch.port1.onmessage = () => {
-      ch.port1.close();
-      fn();
-    };
-    ch.port2.postMessage(0);
-  } catch {
-    setTimeout(fn, 0);
-  }
-}
 
 // ── downloads (batch 8) ────────────────────────────────────────────────────
 // The object URL of the current downloaded-blob source. A saved song plays
@@ -428,13 +400,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const uidSeqRef = useRef(0);
   /** live play/pause mirror for media-session handlers (OS lock-screen buttons) */
   const isPlayingRef = useRef(false);
-  /** wall-clock time of the last pause — the long-pause resume heuristic:
-   *  a pause older than ~30s means the stream's sockets are long dead and the
-   *  resume must RE-PREPARE a fresh stream, not replay the stale element */
-  const pausedAtRef = useRef(0);
-  /** wall-clock time of the last loadDirect — the stall rescues consult it so
-   *  a rescue never double-loads while a resolve is already in flight */
-  const lastLoadAtRef = useRef(0);
 
   // queue mirrors for async callbacks (refs updated in effects — react-compiler safe)
   const queueRef = useRef<QTrack[]>([]);
@@ -509,218 +474,30 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     if (typeof window !== "undefined") (window as any).__dhunEngine = m; // debug handle
   }, []);
 
-  // ── audio elements: ONE active slot (audioRef), two holders ────────────────
-  //  - PROCESSED (default): plays CORS-CLEAN sources only — the web /api/audio
-  //    proxy, the on-device loopback proxy (APK), downloaded blobs. THIS is the
-  //    element the Web-Audio enhancer attaches to: a sourced element fed a
-  //    cross-origin stream with no ACAO headers (googlevideo direct) would be
-  //    tainted by Chromium and output SILENCE — every EQ/loudness/stereo fix
-  //    depends on this split.
-  //  - RAW (fallback): never sourced; plays direct googlevideo URLs when the
-  //    loopback proxy is unavailable. The enhancer follows the ACTIVE element
-  //    (setCurrentAudioElement): its effects simply no-op on the raw lane.
-  const processedElRef = useRef<HTMLAudioElement | null>(null);
-  const rawElRef = useRef<HTMLAudioElement | null>(null);
-  const armedEls = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
-  /** bumped whenever the ACTIVE element changes lane (processed ↔ raw) — the
-   *  progress/ended/error wiring effect re-runs so BOTH lanes always carry the
-   *  auto-advance / progress / rescue listeners (batch27: before this, any raw-
-   *  lane session silently lost ended → auto-advance died and mid-play errors
-   *  were never rescued). */
-  const [audioElEpoch, setAudioElEpoch] = useState(0);
-
-  /** Listener contract (background bridge + pause anchor) — attached ONCE per element. */
-  const armListeners = useCallback((a: HTMLAudioElement) => {
-    if (armedEls.current.has(a)) return;
-    armedEls.current.add(a);
-    a.preload = "auto";
-    // Background-play bridge (APK): the native foreground service follows the
-    // element's audible state so Android never freezes the process mid-song.
-    // On web notifyPlayState is a no-op. Each event rides the exact position
-    // snapshot along so the card's seek bar anchors to truth (Android
-    // extrapolates the seconds in between itself).
-    const snap = () => ({
-      position: a.currentTime || 0,
-      duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : undefined,
-    });
-    a.addEventListener("playing", () => notifyPlayState(true, snap()));
-    a.addEventListener("pause", () => {
-      pausedAtRef.current = Date.now();
-      notifyPlayState(false, snap());
-    });
-    a.addEventListener("seeked", () => notifyPlayState(isPlayingRef.current, snap()));
-    a.addEventListener("ended", () => notifyPlayState(false));
-  }, []);
-
-  /**
-   * THE PREVIOUS BUG (EQ / loudness / stereo / fades all dead on-device):
-   * arming ran ONLY inside `if (!audioRef.current)` — but the JSX
-   * <audio ref={audioRef} hidden /> fills that ref at mount, BEFORE any
-   * effect, so the branch never executed. The enhancer was registered on an
-   * element that never played, the foreground-service listeners were never
-   * attached, and every sound control flipped with zero audible effect.
-   *
-   * Now: the active element is adopted (the JSX one on first call) or created,
-   * armed idempotently, and registered with the enhancer (WeakMap guards make
-   * re-registration a no-op). Returns the PROCESSED element — callers that
-   * need a specific lane use elementForSrc().
-   */
+  // lazily create the audio element (direct engine)
   const getAudio = useCallback(() => {
-    let a = processedElRef.current;
-    if (!a) {
-      const slot = audioRef.current;
-      // adopt the JSX-mounted element (React set the ref at mount) unless the
-      // slot currently holds the raw fallback element
-      a = slot && slot !== rawElRef.current ? slot : new Audio();
-      processedElRef.current = a;
-    }
-    armListeners(a);
-    // CORS mode for the MEDIA FETCH itself: without crossorigin=anonymous the
-    // element fetches in no-cors mode and the graph taints even through the
-    // loopback proxy (the proxy DOES answer ACAO:* — the element must ASK for
-    // CORS). Same-origin (web /api/audio) and blob: sources are unaffected.
-    // Set BEFORE any src assignment — safe for every processed-lane source.
-    a.crossOrigin = "anonymous";
-    if (audioRef.current !== a) {
+    if (!audioRef.current) {
+      const a = new Audio();
+      a.preload = "auto";
+      // Background-play bridge (APK): the native foreground service follows the
+      // element's audible state so Android never freezes the process mid-song.
+      // On web notifyPlayState is a no-op. Each event rides the exact position
+      // snapshot along so the card's seek bar anchors to truth (Android
+      // extrapolates the seconds in between itself).
+      const snap = () => ({
+        position: a.currentTime || 0,
+        duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : undefined,
+      });
+      a.addEventListener("playing", () => notifyPlayState(true, snap()));
+      a.addEventListener("pause", () => notifyPlayState(false, snap()));
+      a.addEventListener("seeked", () => notifyPlayState(isPlayingRef.current, snap()));
+      a.addEventListener("ended", () => notifyPlayState(false));
       audioRef.current = a;
-      setAudioElEpoch((e) => e + 1); // re-wire progress/ended/rescues onto this lane
+      // Levels 2+3: wire the Web-Audio enhancer (loudness normalization, EQ,
+      // fade-in) to THIS element once, at creation.
+      registerAudioElement(a);
     }
-    registerAudioElement(a); // attach the Web-Audio graph (idempotent)
-    return a;
-  }, [armListeners]);
-
-  /** Raw lane — direct cross-origin streams; never routed through Web Audio. */
-  const getAudioRaw = useCallback(() => {
-    let a = rawElRef.current;
-    if (!a) {
-      a = new Audio();
-      rawElRef.current = a;
-    }
-    armListeners(a);
-    // NO crossorigin on the raw lane: direct googlevideo sends no ACAO headers,
-    // and a CORS-mode request would FAIL THE LOAD outright (no playback at
-    // all). Un-sourced + no-cors keeps the direct lane audible.
-    a.removeAttribute("crossorigin");
-    if (audioRef.current !== a) {
-      audioRef.current = a;
-      setAudioElEpoch((e) => e + 1); // re-wire progress/ended/rescues onto this lane
-    }
-    setCurrentAudioElement(a); // enhancer targets it WITHOUT a graph — no taint risk
-    return a;
-  }, [armListeners]);
-
-  /** Which element may carry this source without a Web-Audio taint. */
-  const elementForSrc = useCallback(
-    (src: string): HTMLAudioElement => {
-      if (IS_NATIVE && !isCorsCleanSrc(src)) return getAudioRaw();
-      return getAudio();
-    },
-    [getAudio, getAudioRaw]
-  );
-
-  /**
-   * The ACTIVE element — play/pause/seek/volume must act on whatever element
-   * actually carries playback. Once the raw lane is armed it stays active;
-   * getAudio() would wrongly swap the slot back to the processed element and
-   * pause/play the WRONG one. Only a never-armed session falls through to the
-   * processed default.
-   */
-  const activeAudio = useCallback((): HTMLAudioElement => {
-    const slot = audioRef.current;
-    if (slot && armedEls.current.has(slot)) return slot;
-    return getAudio();
-  }, [getAudio]);
-
-  // ── on-device loopback proxy (APK): the CORS-free pipe that lets Web Audio ──
-  // process googlevideo streams. googlevideo sends no Access-Control-Allow-
-  // Origin headers, so a sourced element fed a DIRECT stream outputs silence.
-  // The native AudioProxyServer (127.0.0.1) re-serves those bytes WITH the
-  // CORS header; the element loads the proxy URL in CORS mode
-  // (crossorigin=anonymous, set on the processed element at arming).
-  // No proxy (older WebView / port busy) → the
-  // raw lane plays direct, unprocessed — audio over silence, always.
-  const proxyPortRef = useRef<number | null>(null);
-  /** consecutive proxied arms that FAILED to deliver audio — ≥2 degrades the
-   *  proxy for 10 minutes (the raw lane plays direct, audible, unprocessed).
-   *  Batch26's ladder never did this: a broken proxy re-armed through the SAME
-   *  dead pipe on every retry and only the embed remained — total silence. */
-  const proxyFailStreakRef = useRef(0);
-  const proxyDisabledUntilRef = useRef(0);
-  /** BATCH30 — the processed lane's OWN degrade counters, separate from the
-   *  proxy's: consecutive songs that played with a live-but-silent Web-Audio
-   *  graph. The batch30 root cause (buildGraph threw after the element was
-   *  sourced) produced exactly this state — element "playing", zero error
-   *  events, diagnostics healthy, no sound at all. ≥2 strikes degrade the
-   *  processed lane for 10 minutes (raw lane plays direct, audible,
-   *  unprocessed) — audible always beats processed. */
-  const graphFailStreakRef = useRef(0);
-  const graphDisabledUntilRef = useRef(0);
-  const graphSilenceTicksRef = useRef(0);
-  /** armed by arm() while the PROCESSED lane plays: replays the current song
-   *  on the raw lane at the current second when the watchdog fires. */
-  const rescueRef = useRef<() => void>(() => {});
-  const nativeProxySrc = useCallback(async (url: string): Promise<string | null> => {
-    if (!IS_NATIVE) return null;
-    if (Date.now() < proxyDisabledUntilRef.current || Date.now() < graphDisabledUntilRef.current) {
-      return null; // degraded (proxy failures or batch30 graph strikes) — raw lane
-    }
-    // BATCH29 HARDENING: the plugin call must ALWAYS settle. A Capacitor bridge
-    // lost mid-call (WebView teardown race) can leave this promise pending
-    // forever — and armDirect clears its 8 s deadline before waiting here, so a
-    // hung call meant NO stall timer ever armed: buffering spinner forever (the
-    // "just showing, just freezing" shape). Race a 2.5 s cap; losing the race
-    // simply plays the SAME bytes direct on the raw lane — audible, unprocessed.
-    const portQuery = (async () => {
-      if (proxyPortRef.current == null) {
-        const port = await getNativeAudioProxy();
-        proxyPortRef.current = port > 0 ? port : null;
-      }
-      return proxyPortRef.current;
-    })();
-    try {
-      const port = await Promise.race([
-        portQuery,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
-      ]);
-      return port ? `http://127.0.0.1:${port}/stream?url=${encodeURIComponent(url)}` : null;
-    } catch {
-      proxyPortRef.current = null;
-      return null;
-    }
-  }, []);
-
-  // ── BATCH30 AUDIBILITY WATCHDOG ─────────────────────────────────────────────
-  // The one failure every arm/resolve/embed ladder can miss: the element claims
-  // to play — no error event, currentTime advancing — while the Web-Audio graph
-  // claims its audio and feeds NOTHING to the speakers (a context that never
-  // leaves "suspended", or a build that died after the element was claimed).
-  // batch30's root cause produced exactly this state and no ladder could see
-  // it. While the direct engine drives the PROCESSED element, a context that
-  // stays non-running for ~3 s of play fires the rescue: the same song re-arms
-  // on the raw lane (direct, audible, unprocessed) at the current second. Two
-  // strikes degrade the processed lane for 10 minutes.
-  useEffect(() => {
-    const id = setInterval(() => {
-      if (!isPlayingRef.current || engineRef.current !== "direct" || audioRef.current !== processedElRef.current) {
-        graphSilenceTicksRef.current = 0;
-        return;
-      }
-      if (!enhancerSilentRisk()) {
-        graphSilenceTicksRef.current = 0;
-        return;
-      }
-      graphSilenceTicksRef.current += 1;
-      if (graphSilenceTicksRef.current < 3) return;
-      graphSilenceTicksRef.current = 0;
-      graphFailStreakRef.current += 1;
-      if (graphFailStreakRef.current >= 2) {
-        graphDisabledUntilRef.current = Date.now() + 10 * 60_000;
-      }
-      const rescue = rescueRef.current;
-      rescueRef.current = () => {}; // one shot — the next arm re-arms it
-      rescue();
-    }, 1000);
-    return () => clearInterval(id);
+    return audioRef.current;
   }, []);
 
   const clearSimTick = useCallback(() => {
@@ -1006,7 +783,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             bumpAnchorFocus();
           } else if (s === "paused") {
             // a deliberate pause is healthy playback — stand down the failure watchdog
-            pausedAtRef.current = Date.now();
             setIsPlaying(false);
             notifyPlayState(false, { position: ytEmbed.getTime(), duration: ytEmbed.getDuration() });
             if (embedWatchdogRef.current) {
@@ -1050,98 +826,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // ── direct engine: load + play, with a hard timeout so gated resolves never stall ──
   /** generation token — a stale `{once}` listener from a superseded load must never act */
   const directLoadSeqRef = useRef(0);
-  /** last time the user was told the bot-gate routed playback to the embed — the notice stays quiet for 10 min after */
-  const lastGateNoticeAtRef = useRef(0);
-
-  // ── native takeover stream cache (the "close the app, music keeps going" fix) ──
-  // The OLD payload handed Android's MediaPlayer `https://localhost/api/audio/…`
-  // — the APK has NO server, so the takeover could never play (music died on
-  // close; no dynamic island). The service needs ABSOLUTE, ALREADY-RESOLVED
-  // stream URLs. The WebView caches every URL it resolves (per videoId) and
-  // prefetches the AAC lane for the current + next tracks in the background —
-  // Android's MediaPlayer handles MP4/AAC range-seeking most reliably.
-  const takeoverUrlCacheRef = useRef<Map<string, string>>(new Map());
-  const takeoverPrefetchingRef = useRef<Set<string>>(new Set());
-  /** ids whose takeover cache entry is already the AAC lane (island-safe) —
-   *  the AAC re-resolve runs once per track, never again on a pause/resume
-   *  re-prepare of the same song */
-  const takeoverAacRef = useRef<Set<string>>(new Set());
-
-  /**
-   * Re-push the APK card payload from CURRENT truth: the track-change effect
-   * fires before any resolve, so the service would otherwise keep remembering
-   * the PREVIOUS song's stream URL (closing the app restarted the wrong song).
-   * Called whenever the takeover cache gains a URL (current track resolved;
-   * each background prefetch completion).
-   */
-  const pushNativeCard = useCallback(() => {
-    if (!IS_NATIVE) return;
-    const cur = currentRef.current;
-    if (!cur) return;
-    try {
-      notifyNativeMedia({
-        title: cur.title,
-        artist: cur.artist,
-        album: (cur.album || cur.movie || "").trim(),
-        cover: cur.cover,
-        playing: isPlayingRef.current,
-        duration: cur.duration > 0 ? cur.duration : undefined,
-        streamUrl: takeoverUrlCacheRef.current.get(cur.id),
-        queue: queueRef.current
-          .slice(queueIndexRef.current + 1, queueIndexRef.current + 26)
-          .map((x) => {
-            const url = takeoverUrlCacheRef.current.get(x.id);
-            if (!url) return null; // unresolved track — the native queue skips it
-            const item: NativeQueueItem = {
-              title: x.title,
-              artist: x.artist,
-              album: (x.album || x.movie || "").trim() || undefined,
-              cover: x.cover,
-              duration: x.duration > 0 ? x.duration : undefined,
-              url,
-            };
-            return item;
-          })
-          .filter((x): x is NativeQueueItem => x !== null),
-      });
-    } catch {
-      /* the card is an enhancement — never break playback over it */
-    }
-  }, []);
-
-  const prefetchTakeoverUrls = useCallback((tracks: (Track | null | undefined)[], forceAac = false) => {
-    if (!IS_NATIVE) return;
-    // THE GATE HAMMER (batch27): each prefetch runs the full 3-client /player
-    // chain — ×3 tracks per song tap. While the bot-gate is active that is a
-    // barrage against the very endpoint that flagged us. Skip while gated; the
-    // takeover payload simply stays empty (close-the-app keeps nothing to
-    // continue) and refills the moment the gate lifts.
-    if (isGateLikely()) return;
-    for (const t of tracks) {
-      if (!t?.id || takeoverPrefetchingRef.current.has(t.id)) continue;
-      // forceAac (the CURRENT track): re-resolve its AAC lane even though the
-      // opus playback URL is already cached — the entry is then OVERWRITTEN
-      // with the MediaPlayer-friendly AAC url the close-the-app takeover
-      // streams (the WebView itself keeps its opus URL). Others: fetch once.
-      if (takeoverAacRef.current.has(t.id)) continue;
-      if (!forceAac && takeoverUrlCacheRef.current.has(t.id)) continue;
-      takeoverPrefetchingRef.current.add(t.id);
-      void (async () => {
-        try {
-          const r = await resolveNativeAudio(t.id, t.title, t.artist, t.duration, "aac");
-          if (r?.url) {
-            takeoverAacRef.current.add(t.id);
-            takeoverUrlCacheRef.current.set(t.id, r.url);
-            pushNativeCard(); // the service's queue gains this track's URL
-          }
-        } catch {
-          /* best-effort — a failed prefetch only means no takeover for that track */
-        } finally {
-          takeoverPrefetchingRef.current.delete(t.id); // allow a later retry
-        }
-      })();
-    }
-  }, [pushNativeCard]);
   const loadDirect = useCallback(
     (track: Track, opts?: { startAt?: number; paused?: boolean; pauseOnDenied?: boolean; restored?: boolean; directUrl?: string }) => {
       const startAt = Math.max(0, Math.floor(opts?.startAt ?? 0));
@@ -1150,13 +834,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // restored sessions never auto-skip or muted-embed on total engine failure —
       // the song the user last heard STAYS on screen exactly where they left it
       const restored = opts?.restored ?? false;
-      lastLoadAtRef.current = Date.now(); // rescues consult this — no double-loads
       stopSim();
       setEngineBoth("direct");
       setProgressExact(0);
       setPreviewLimited(false);
       setBuffering(true);
-      getAudio(); // adopt/prepare the default processed element; arm() picks the lane element
+      const a = getAudio();
+      a.volume = volumeRef.current;
       const mySeq = ++directLoadSeqRef.current;
 
       const flipToEmbed = () => {
@@ -1166,7 +850,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           directTimerRef.current = null;
         }
         if (restored) {
-          audioRef.current?.pause();
+          a.pause();
           if (paused) {
             // restored-paused: hold — the song wasn't playing; one tap resumes it
             // at the saved second. Re-assert the display: the failed arm means no
@@ -1187,23 +871,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         // CRITICAL: the direct stream may still be live (slow resolve that lands late).
         // Pause it BEFORE the embed starts or both play at once — the classic glitch.
-        audioRef.current?.pause();
+        a.pause();
         if (engineRef.current === "direct") embedPlay(track);
       };
-      const onLoaded = (startAtEff?: number) => {
+      const onLoaded = () => {
         if (directLoadSeqRef.current !== mySeq) return;
         if (directTimerRef.current) {
           clearTimeout(directTimerRef.current);
           directTimerRef.current = null;
         }
         setBuffering(false);
-        const el = audioRef.current; // the element arm() actually picked
-        if (!el) return;
-        // session-restore / rescue position — clamp inside the element's real length
-        const from = Math.max(0, Math.floor(startAtEff ?? startAt));
-        if (from > 0 && Number.isFinite(el.duration) && el.duration > 0) {
+        // session-restore position — clamp inside the element's real length
+        if (startAt > 0 && Number.isFinite(a.duration) && a.duration > 0) {
           try {
-            el.currentTime = Math.min(from, Math.max(0, el.duration - 1));
+            a.currentTime = Math.min(startAt, Math.max(0, a.duration - 1));
           } catch {
             /* a mid-load seek can throw — the song just starts from 0 */
           }
@@ -1211,74 +892,31 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // duration truth-sync (same contract as the embed poll): the element's real
         // length is adopted the moment metadata lands — loadedmetadata fires before
         // playback — so the total is exact from the first tick and never flips mid-track
-        if (el.duration > 30 && Math.round(el.duration) !== track.duration) {
-          if (track.duration > 30 && el.duration < track.duration * 0.85) setPreviewLimited(true);
-          setQueue((q) => q.map((t) => (t.id === track.id ? { ...t, duration: Math.round(el.duration) } : t)));
-        }
-        // the PROCESSED lane delivered metadata → the loopback proxy is healthy
-        // again: clear the failure streaks so future songs get the full (EQ/
-        // loudness/speaker-stage) path (batch27 proxy, batch30 graph)
-        if (el === processedElRef.current) {
-          proxyFailStreakRef.current = 0;
-          graphFailStreakRef.current = 0;
+        if (a.duration > 30 && Math.round(a.duration) !== track.duration) {
+          if (track.duration > 30 && a.duration < track.duration * 0.85) setPreviewLimited(true);
+          setQueue((q) => q.map((t) => (t.id === track.id ? { ...t, duration: Math.round(a.duration) } : t)));
         }
       };
 
-      /** attach the listener contract + stall timer + start playback (shared by both runtimes)
-       *  batch30 options: forceRaw bypasses the lane picker (the audibility rescue replays
-       *  the current song direct + unprocessed); startAtOverride re-anchors the rescue's
-       *  restart at the second the silent state was detected. */
-      const arm = (src: string, onErr: () => void, o?: { forceRaw?: boolean; startAtOverride?: number }) => {
-        // The lane element is picked from the SOURCE: CORS-clean srcs (same-origin
-        // proxy, loopback proxy, blob) ride the processed element with the Web-Audio
-        // graph; direct googlevideo (native, no CORS headers) MUST ride the raw
-        // element — a sourced element fed a tainted stream outputs silence.
-        // forceRaw (batch30 watchdog rescue) skips the picker: the graph was live
-        // but silent, so this song replays on the raw lane — audible first.
-        rescueRef.current = () => {}; // re-armed below only for the playing processed lane
-        const el = o?.forceRaw ? getAudioRaw() : elementForSrc(src);
-        el.volume = volumeRef.current;
-        // streamUrlRef drives session-restore: keep the RAW stream URL — a
-        // loopback proxy URL carries an ephemeral port that dies with the
-        // process, and restoring it would cost a needless error + re-resolve
-        let savedUrl = src;
-        if (src.startsWith("http://127.0.0.1:")) {
-          try {
-            savedUrl = new URL(src).searchParams.get("url") ?? src;
-          } catch {
-            /* keep the proxy URL — the error path re-resolves anyway */
-          }
-        }
-        streamUrlRef.current = { id: track.id, url: savedUrl };
-        el.addEventListener("loadedmetadata", () => onLoaded(o?.startAtOverride), { once: true });
-        el.addEventListener("error", onErr, { once: true });
+      /** attach the listener contract + stall timer + start playback (shared by both runtimes) */
+      const arm = (src: string, onErr: () => void) => {
+        streamUrlRef.current = { id: track.id, url: src };
+        a.addEventListener("loadedmetadata", onLoaded, { once: true });
+        a.addEventListener("error", onErr, { once: true });
         if (paused) {
           // session restore (was paused): arm the source at the saved position,
           // but never autoplay and never run the stall timer — the mini player
           // simply shows the song, one tap from continuing
-          el.src = src;
+          a.src = src;
           setBuffering(false);
           setIsPlaying(false);
           return;
         }
         if (directTimerRef.current) clearTimeout(directTimerRef.current);
-        // native: the loopback proxy hop (connect + upstream GET) needs more than
-        // 4 s on mobile data — 4 s killed healthy arms and yanked the embed in
-        directTimerRef.current = setTimeout(flipToEmbed, IS_NATIVE ? 10000 : 4000);
-        el.src = src;
+        directTimerRef.current = setTimeout(flipToEmbed, 4000);
+        a.src = src;
         fadeIn(220); // no click/pop on the first audible sample (Web-Audio fade)
-        // BATCH30 AUDIBILITY LADDER: while the PROCESSED element plays, the
-        // component-scope watchdog watches for the live-but-silent graph state;
-        // ~3 s of it fires rescueRef — the same song re-armed on the RAW lane at
-        // the current second (direct, audible, unprocessed). Raw lanes cannot be
-        // silenced by the graph, so there the rescue stays a no-op.
-        if (el === processedElRef.current) {
-          rescueRef.current = () => {
-            if (directLoadSeqRef.current !== mySeq) return; // superseded
-            arm(src, onErr, { forceRaw: true, startAtOverride: audioRef.current?.currentTime || 0 });
-          };
-        }
-        el.play().catch((err: unknown) => {
+        a.play().catch((err: unknown) => {
           if (pauseOnDenied && (err as DOMException | undefined)?.name === "NotAllowedError") {
             // autoplay policy denied the fresh page — don't PARK the song: the
             // embed continues at the same second (muted if it must; the first tap
@@ -1316,30 +954,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       const armDirect = (src: string, onErr: () => void) => {
         if (directLoadSeqRef.current !== mySeq) return;
         clearTimeout(deadline);
-        // NATIVE: route cross-origin streams through the on-device loopback proxy
-        // so the processed element's Web-Audio graph stays legal (EQ / loudness /
-        // speaker stage audible). AUDIBLE-FIRST LADDER (batch27): if the proxied
-        // arm fails, the SAME bytes are retried on the RAW lane (direct, audible,
-        // unprocessed) BEFORE the expensive re-resolve/embed ladder — batch26
-        // routed every retry back through the same dead pipe, so a broken proxy
-        // meant total silence. Two failures degrade the proxy for 10 min.
-        if (IS_NATIVE && !isCorsCleanSrc(src)) {
-          void nativeProxySrc(src).then((proxied) => {
-            if (directLoadSeqRef.current !== mySeq) return; // superseded while wrapping
-            if (!proxied) return arm(src, onErr); // proxy off/degraded → raw lane, audible
-            const onProxiedErr = () => {
-              if (directLoadSeqRef.current !== mySeq) return;
-              proxyFailStreakRef.current++;
-              proxyPortRef.current = null; // the server may have died — re-query the plugin next time
-              if (proxyFailStreakRef.current >= 2) {
-                proxyDisabledUntilRef.current = Date.now() + 10 * 60_000;
-              }
-              arm(src, onErr); // same source, direct + audible — then the ladder
-            };
-            arm(proxied, onProxiedErr);
-          });
-          return;
-        }
         arm(src, onErr);
       };
       // Terminal fallback for BOTH runtimes is the embed engine (flipToEmbed
@@ -1393,16 +1007,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             armDirect(opts.directUrl, onErrDirect);
             return;
           }
-          // GATED FAST-FLIP (batch20): when the bot-gate is already known active,
-          // a resolve attempt is wasted seconds of frozen buffering — resolveStreamSmart
-          // returns null without making a single /player call (that's the whole point of
-          // the gate). Saved copies and still-valid session URLs above keep playing
-          // (googlevideo URLs stay IP-valid ~6h even while the gate is up); everything
-          // else goes STRAIGHT to the embed engine instead of staring at the spinner.
-          if (IS_NATIVE && isGateLikely()) {
-            settled = true;
-            return flipToEmbed();
-          }
           if (!IS_NATIVE) {
             // WEB: the proxy IS the resolve path (CORS forbids the in-process chain).
             // quality rides along: the sound-quality chip's high/saver choice.
@@ -1433,30 +1037,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           const stream = await resolveNativeAudio(track.id, track.title, track.artist, track.duration);
           if (!isLive()) return; // superseded, or the deadline already flipped to embed
           settled = true;
-          if (!stream) {
-            // GATE AWARE (batch27): resolve is null and the bot-gate is active —
-            // the embed engine IS the playback path now. Tell the user why (once
-            // per while) instead of sitting in silent buffering.
-            if (isGateLikely() && typeof window !== "undefined" && Date.now() - lastGateNoticeAtRef.current > 10 * 60_000) {
-              lastGateNoticeAtRef.current = Date.now();
-              window.dispatchEvent(new Event("dhun:stream-gated"));
-            }
-            return flipToEmbed();
-          }
-          // takeover cache: the resolved URL this device minted is what the native
-          // service must remember for the close-the-app takeover (dynamic island)
-          takeoverUrlCacheRef.current.set(track.id, stream.url);
-          // ISLAND RELIABILITY (batch31): the WebView's playback lane is OPUS
-          // (WebM), but Android's MediaPlayer handles MP4/AAC range-seeking far
-          // more reliably — so the CURRENT track is additionally re-resolved on
-          // the AAC lane and its cache entry is overwritten with that URL for
-          // the takeover (the WebView keeps streaming the opus URL it armed).
-          // The queue's next tracks are prefetched AAC as before.
-          prefetchTakeoverUrls([track], true);
-          prefetchTakeoverUrls([queueRef.current[queueIndexRef.current + 1], queueRef.current[queueIndexRef.current + 2]]);
-          // re-push the card payload NOW that this track's takeover URL exists
-          // (the track-change push fired BEFORE the resolve — see pushNativeCard)
-          pushNativeCard();
+          if (!stream) return flipToEmbed();
           // Level-2/3 truth: what the device is actually listening to (client,
           // codec lane, kbps) + the track's measured loudness → normalization.
           setStreamInfo({
@@ -1476,7 +1057,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
       })();
     },
-    [getAudio, embedPlay, stopSim, setEngineBoth, setProgressExact, elementForSrc, nativeProxySrc, prefetchTakeoverUrls, pushNativeCard]
+    [getAudio, embedPlay, stopSim, setEngineBoth, setProgressExact]
   );
 
   /** generation token — a superseded async load (old song's id-swap search landing late)
@@ -1685,12 +1266,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // track-end / Next during a prefill can never strand playback on a dead song.
       if (autoplayRef.current) {
         await extendRadio().catch(() => {});
-        // give the settled append a beat to commit to queueRef, then look for room ahead.
-        // MessageChannel ticks — setTimeout-based sleeps NEVER fire with the screen
-        // off, and this loop is the difference between "next song plays in the
-        // background" and playback stranding at the end of the queue.
-        for (let k = 0; k < 12 && queueRef.current.length <= i + 1; k++) {
-          await new Promise<void>((r) => backgroundSafeTask(r));
+        // give the settled append a beat to commit to queueRef, then look for room ahead
+        for (let k = 0; k < 10 && queueRef.current.length <= i + 1; k++) {
+          await new Promise((r) => setTimeout(r, 25));
         }
         if (queueRef.current.length > i + 1) {
           setQueueIndex(i + 1);
@@ -1830,13 +1408,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
     // skip when the resolved-id swap (mock → real videoId) triggered this render
     if (current.id === loadedIdRef.current) return;
-    // background-safe deferral (was setTimeout(0), which NEVER fires with the
-    // screen off — the #1 cause of "the song ended and the next never started"
-    // in the background). loadSeqRef guards superseded loads.
-    backgroundSafeTask(() => {
-      if (current.id !== queueRef.current[queueIndexRef.current]?.id) return;
-      loadAndPlay(current);
-    });
+    // defer out of the effect body (react-compiler: no sync setState in effects)
+    const id = setTimeout(() => loadAndPlay(current), 0);
+    return () => clearTimeout(id);
   }, [queueIndex, current?.id, loadAndPlay]);
 
   // ── heard memory: every song played or skipped past counts as "heard" ──────
@@ -1883,58 +1457,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         stopSim();
       }
     };
-    // ── mid-play death rescues (batch24) ──
-    // A stream that dies mid-play (socket reset, URL revoked, cell-tower hop):
-    // the once-only error listeners armed at load are long consumed, so without
-    // these the element sits silent forever while the UI says "playing".
-    // EVENT-driven — element events still fire while the page is hidden (no
-    // timers involved), so the rescue works in the background too.
-    const rescueAt = (at: number) => {
-      if (Date.now() - lastLoadAtRef.current < 8000) return; // a load is already in flight
-      const cur = currentRef.current;
-      if (!cur) return;
-      try {
-        a.pause();
-      } catch {
-        /* dead element — loadDirect rebuilds anyway */
-      }
-      loadDirect(cur, { startAt: Math.max(0, at) });
-    };
-    const onError = () => {
-      if (engineRef.current !== "direct") return;
-      if (Date.now() - pausedAtRef.current < 2000) return; // a deliberate pause raced the error
-      rescueAt(a.currentTime || 0);
-    };
-    const onStalled = () => {
-      if (engineRef.current !== "direct" || !isPlayingRef.current) return;
-      // "stalled" also fires during normal buffering — only act when the
-      // element is STILL starved a beat later. The delay is a convenience
-      // (best-effort when hidden); the hard 'error' event needs no timer.
-      const at = a.currentTime || 0;
-      backgroundSafeTask(() => {
-        if (engineRef.current !== "direct" || !isPlayingRef.current) return;
-        if (!a.paused && a.readyState >= 3) return; // recovered on its own
-        rescueAt(at);
-      }, 4000);
-    };
     a.addEventListener("timeupdate", onTime);
     a.addEventListener("ended", onEnded);
     a.addEventListener("waiting", onWaiting);
     a.addEventListener("playing", onPlaying);
-    a.addEventListener("error", onError);
-    a.addEventListener("stalled", onStalled);
     return () => {
       a.removeEventListener("timeupdate", onTime);
       a.removeEventListener("ended", onEnded);
       a.removeEventListener("waiting", onWaiting);
       a.removeEventListener("playing", onPlaying);
-      a.removeEventListener("error", onError);
-      a.removeEventListener("stalled", onStalled);
     };
-    // audioElEpoch: the ACTIVE element changes lane (processed ↔ raw) at arm
-    // time — this effect MUST re-run onto the new lane or raw-lane sessions lose
-    // ended (no auto-advance), progress and the mid-play rescues (batch27 fix).
-  }, [stopSim, tickProgress, loadDirect, audioElEpoch]);
+  }, [stopSim, tickProgress]);
 
   const togglePlay = useCallback(() => {
     // resume may come from the OS card — same gesture contract as playTrack
@@ -1943,10 +1476,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       setIsPlaying((p) => {
         const n = !p;
         if (n) startSim(simProgressRef.current);
-        else {
-          clearSimTick();
-          pausedAtRef.current = Date.now();
-        }
+        else clearSimTick();
         return n;
       });
       return;
@@ -1957,7 +1487,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       else ytEmbed.play();
       return;
     }
-    const a = activeAudio();
+    const a = getAudio();
     if (a.error) {
       // dead element (failed load / restored session on a gated network) — a.play()
       // on it is a silent no-op forever; resolve a fresh stream instead
@@ -1968,33 +1498,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       }
     }
     if (a.paused) {
-      // THE LONG-PAUSE RESUME (the user's gym scenario, batch24): pause via lock
-      // screen / earbuds, minutes pass, ▶ pressed — and the old code replayed the
-      // STALE element: its googlevideo sockets died during the pause (mobile
-      // networks drop idle connections; Doze kills the rest), its once-only error
-      // listeners were long consumed, and Chromium freezes JS timers while the
-      // activity is stopped — so the 6s watchdog below never fired either. The
-      // user tapped ▶ into silence forever. The fix is what ExoPlayer players
-      // do: a pause older than ~30s means RE-PREPARE, not replay — throw the
-      // stale element away and load a FRESH stream at the paused second. The
-      // resolve chain runs on native HTTP (CapacitorHttp), which does not
-      // depend on page timers, so this path works even mid-background.
-      const pauseMs = pausedAtRef.current > 0 ? Date.now() - pausedAtRef.current : 0;
+      // THE RESUME WATCHDOG (user's gym scenario): pause via lock screen/earbuds,
+      // minutes pass, ▶ pressed — and the element sits silent forever. The armed
+      // listeners are { once } and already consumed at first arm, so a stream
+      // that DIED during the pause (googlevideo revokes, OEM network resets)
+      // fires 'error' into the void and play() either rejects or resolves into
+      // eternal buffering — the old code swallowed all of it. Now: if nothing
+      // audible happens within 6s (or play() rejects outright), re-resolve a
+      // fresh stream and re-arm at the paused second. The first tap resumes.
       const anchor = Number.isFinite(a.currentTime) && a.currentTime > 1 ? a.currentTime : 0;
-      const cur = currentRef.current;
-      if (pauseMs > 30_000 && cur && engineRef.current === "direct") {
-        try {
-          a.pause();
-        } catch {
-          /* dead element — loadDirect rebuilds anyway */
-        }
-        loadDirect(cur, { startAt: anchor });
-        return;
-      }
-      // fresh short pause: the buffer is still warm — try the fast path first.
-      // THE RESUME WATCHDOG: if nothing audible happens within 6s (or play()
-      // rejects outright), re-resolve a fresh stream and re-arm at the paused
-      // second. The first tap resumes.
       let started = false;
       const onStarted = () => {
         started = true;
@@ -2024,8 +1536,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   }, [getAudio, startSim, clearSimTick, loadDirect]);
 
   // reflect audio play/pause into isPlaying (direct engine)
-  // audioElEpoch: follow lane switches (see the wiring effect above) — on a raw
-  // lane the ⏸/▶ button and the native card must still mirror reality (batch27)
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
@@ -2041,7 +1551,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       a.removeEventListener("play", onPlay);
       a.removeEventListener("pause", onPause);
     };
-  }, [audioElEpoch]);
+  }, []);
 
   const next = useCallback(() => {
     void advanceRef.current(false);
@@ -2079,10 +1589,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setProgressExact(sec);
         return;
       }
-      const a = activeAudio();
+      const a = getAudio();
       if (a.duration && Number.isFinite(a.duration)) a.currentTime = sec;
     },
-    [activeAudio, setProgressExact]
+    [getAudio, setProgressExact]
   );
 
   const setVolume = useCallback(
@@ -2094,13 +1604,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       } catch {
         /* private mode */
       }
-      const a = activeAudio();
+      const a = getAudio();
       a.volume = v;
       ytEmbed.setVolume(v);
       // volume slider is a user gesture — recover from a muted autoplay naturally
       ytEmbed.unmuteNow();
     },
-    [activeAudio]
+    [getAudio]
   );
 
   /** explicit recovery from the muted-autoplay fallback ("tap for sound" pill) */
@@ -2317,10 +1827,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // APK notification/lock-screen card: MediaPlaybackService evaluates
     // window.__waveMediaAction(action) for its prev/play-pause/next buttons —
     // same guarded semantics as the MediaSession handlers above.
-    const w = window as unknown as {
-      __waveMediaAction?: (action: string, pos?: number) => void;
-      __wavePlaybackBusy?: () => boolean;
-    };
+    const w = window as unknown as { __waveMediaAction?: (action: string, pos?: number) => void };
     w.__waveMediaAction = (action: string, pos?: number) => {
       try {
         if (action === "play") {
@@ -2358,29 +1865,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         /* a dead card button must never crash the player */
       }
     };
-    // The service's PLAY-RESCUE LADDER consults this: "is the JS side actually
-    // doing anything?" — playing, mid-load, or buffering. False = genuinely
-    // idle, so a re-sent play command is safe; true = hands off, a rescue would
-    // only stomp a resolve already in flight. Defaults to true when unsure —
-    // the ladder must never reload the WebView on a guess.
-    w.__wavePlaybackBusy = () => {
-      try {
-        if (isPlayingRef.current || pendingRef.current) return true;
-        if (engineRef.current === "sim") return true;
-        if (engineRef.current === "embed") {
-          const st = ytEmbed.getState();
-          return st !== "paused" && st !== "unstarted";
-        }
-        const a = audioRef.current;
-        if (a && !a.paused) return true;
-        return false;
-      } catch {
-        return true;
-      }
-    };
     return () => {
       delete w.__waveMediaAction;
-      delete w.__wavePlaybackBusy;
       clearMediaSession();
     };
   }, [togglePlay, next, prev, seek, readPosition, readDuration, toggleShuffle, cycleRepeat]);
@@ -2393,59 +1879,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const modeHint = [shuffle ? "Shuffle on" : "", repeat === 1 ? "Loop all" : "", repeat === 2 ? "Loop one" : ""]
     .filter(Boolean)
     .join(" · ");
-  // ── APK takeover payload helpers ────────────────────────────────────────────
-  // While the WebView is alive it owns playback; the service only REMEMBERS
-  // these two payloads. If the user CLOSES the app from recents while audible,
-  // the service starts its own MediaPlayer from the remembered URL at the
-  // current second — music and the system media card (the Android "dynamic
-  // island" equivalent: the pill/lock-screen/Quick-Settings player) keep going,
-  // and the native player auto-advances through the remembered queue.
-  // The AAC lane (not the WebView's opus) is used on purpose: Android's
-  // MediaPlayer handles MP4/AAC range-seeking the most reliably.
-  // THE FIX (dynamic island): the payload used to carry
-  // `${window.location.origin}/api/audio/…` — a URL only a SERVER can serve, and
-  // the APK has none, so Android's MediaPlayer could never open it and closing
-  // the app always killed the music. Now it carries the RESOLVED googlevideo URL
-  // from the takeover cache (AAC lane, minted by this device — same IP the
-  // service will stream from).
-  const nativeTakeoverUrl = useCallback((t: Track | null | undefined) => {
-    if (!t) return undefined;
-    try {
-      return takeoverUrlCacheRef.current.get(t.id);
-    } catch {
-      return undefined;
-    }
-  }, []);
-
-  const nativeTakeoverQueue = useCallback((start: number): NativeQueueItem[] | undefined => {
-    if (typeof window === "undefined") return undefined;
-    const items = queueRef.current.slice(start, start + 25);
-    if (items.length === 0) return undefined;
-    try {
-      // only tracks with an ALREADY-RESOLVED url go to the native queue — the
-      // Java side skips items without one, and a dead localhost URL would just
-      // make its MediaPlayer error out mid-queue
-      const resolved = items
-        .map((x) => {
-          const url = takeoverUrlCacheRef.current.get(x.id);
-          if (!url) return null;
-          const item: NativeQueueItem = {
-            title: x.title,
-            artist: x.artist,
-            album: (x.album || x.movie || "").trim() || undefined,
-            cover: x.cover,
-            duration: x.duration > 0 ? x.duration : undefined,
-            url,
-          };
-          return item;
-        })
-        .filter((x): x is NativeQueueItem => x !== null);
-      return resolved.length > 0 ? resolved : undefined;
-    } catch {
-      return undefined;
-    }
-  }, []);
-
   // track-change detector: the card's seek bar must restart from 0 on a NEW
   // song (the service keeps extrapolating the old position otherwise), but a
   // mid-song re-push (shuffle/repeat toggle) must NOT rewind it
@@ -2465,9 +1898,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           }
         : null
     );
-    // APK card mirrors the same content (null tears the service + card down).
-    // streamUrl + queue ride along so the service can take playback over if
-    // the app is closed while audible.
+    // APK card mirrors the same content (null tears the service + card down)
     notifyNativeMedia(
       current
         ? {
@@ -2478,12 +1909,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             playing: isPlayingRef.current,
             duration: current.duration > 0 ? current.duration : undefined,
             position: idChanged ? 0 : undefined,
-            streamUrl: nativeTakeoverUrl(current),
-            queue: nativeTakeoverQueue(queueIndexRef.current + 1),
           }
         : null
     );
-  }, [current?.id, current?.title, current?.artist, current?.album, current?.movie, current?.cover, nativeTakeoverUrl, nativeTakeoverQueue]);
+  }, [current?.id, current?.title, current?.artist, current?.album, current?.movie, current?.cover]);
 
   // mirror isPlaying — a stale state renders a dead ⏸/▶ button
   useEffect(() => {
