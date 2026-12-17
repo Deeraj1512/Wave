@@ -10,10 +10,10 @@
  */
 import { useSyncExternalStore } from "react";
 import { thumbsApi } from "./api";
+import { readMigrated } from "./storageMigrate";
 
-const LS_KEY = "dhun.covers.v1";
-const STORE_KEY_ART = "dhun.artKey.v1"; // title|artist → url (mock tracks, stable across sessions)
-const STORE_KEY_ID = "dhun.artId.v1"; // id → url (videoId-keyed, e.g. resolved by title swap)
+const LS_KEY = "wave.covers.v1"; // id → url (videoId-keyed, e.g. resolved by title swap)
+const STORE_KEY_ART = "wave.artKey.v1"; // title|artist → url (mock tracks, stable across sessions)
 
 const byKey = new Map<string, string>();
 const byId = new Map<string, string>();
@@ -24,8 +24,8 @@ function hydrate() {
   if (hydrated || typeof window === "undefined") return;
   hydrated = true;
   try {
-    for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(STORE_KEY_ART) ?? "{}") as Record<string, string>)) byKey.set(k, v);
-    for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(LS_KEY) ?? "{}") as Record<string, string>)) byId.set(k, v);
+    for (const [k, v] of Object.entries(JSON.parse(readMigrated(STORE_KEY_ART) ?? "{}") as Record<string, string>)) byKey.set(k, v);
+    for (const [k, v] of Object.entries(JSON.parse(readMigrated(LS_KEY) ?? "{}") as Record<string, string>)) byId.set(k, v);
   } catch {
     /* fresh install */
   }

@@ -15,6 +15,7 @@
 
 import { tasteWeights, topWeighted } from "./tasteEngine/score";
 import { fold as tasteFold } from "./tasteEngine/store";
+import { readMigrated } from "./storageMigrate";
 
 export interface HistoryEntry {
   id: string; // real videoId when known; mock seed ids tolerated but never used as radio seeds
@@ -28,7 +29,7 @@ export interface HistoryEntry {
   lang?: string;
 }
 
-const LS_KEY = "dhun.history.v1";
+const LS_KEY = "wave.history.v1"; // legacy key (pre-Phase-4) is migrated by ./storageMigrate
 const CAP = 120;
 
 const byId = new Map<string, HistoryEntry>();
@@ -40,7 +41,7 @@ function hydrate() {
   if (hydrated || typeof window === "undefined") return;
   hydrated = true;
   try {
-    for (const e of JSON.parse(localStorage.getItem(LS_KEY) ?? "[]") as HistoryEntry[]) byId.set(e.id, e);
+    for (const e of JSON.parse(readMigrated(LS_KEY) ?? "[]") as HistoryEntry[]) byId.set(e.id, e);
   } catch {
     /* fresh install */
   }

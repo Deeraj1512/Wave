@@ -20,11 +20,13 @@
  *    max via WaveAudio.raiseMediaVolume — plus the opus 160 kbps quality
  *    upgrade which plays noticeably cleaner at the same loudness.
  *
- * The chosen boost level persists (dhun.boost) and is restored on load.
+ * The chosen boost level persists (wave.boost) and is restored on load.
  * Boost only ever shapes loudness — playback truth stays the audio element.
  */
 
-const BOOST_KEY = "dhun.boost";
+import { readMigrated } from "./storageMigrate";
+
+const BOOST_KEY = "wave.boost"; // legacy key (pre-Phase-4) is migrated by ./storageMigrate
 
 /** Boost levels — index 0 = off. Gain multipliers for the Web Audio chain. */
 export const BOOST_GAINS = [1, 1.3, 1.6, 2];
@@ -48,7 +50,7 @@ function isNative(): boolean {
 let level = 0;
 try {
   if (typeof window !== "undefined") {
-    const n = Number(localStorage.getItem(BOOST_KEY));
+    const n = Number(readMigrated(BOOST_KEY));
     if (Number.isFinite(n) && n >= 0 && n <= BOOST_GAINS.length - 1) level = Math.round(n);
   }
 } catch {

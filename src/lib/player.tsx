@@ -8,7 +8,7 @@ import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
 import { familiarSet } from "./taste";
-import { writeEvent, fold, type TasteEvent, type TasteEventKind } from "./tasteEngine/store";
+import { writeEvent, fold, writeAlias, type TasteEvent, type TasteEventKind } from "./tasteEngine/store";
 import { tasteWeights } from "./tasteEngine/score";
 import { buildSeedPool, type SeedSlot } from "./tasteEngine/seeds";
 import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
@@ -27,6 +27,22 @@ import {
   setAnchorPlaying,
   bumpAnchorFocus,
 } from "./mediaSession";
+import { migrateLegacyStorage, readMigrated } from "./storageMigrate";
+
+// ── storage keys (Phase 4: unified wave.*) ────────────────────────────────────
+// Legacy pre-Phase-4 keys are migrated once by ./storageMigrate (it also self-runs
+// on import; this explicit call is the order-proof guarantee that the copy
+// pass is complete before the lazy initializers below read these keys during
+// first render). Reads go through readMigrated() so the one-release-cycle
+// legacy fallback still answers if the copy pass was blocked (quota/private
+// mode); writes always target the wave.* key.
+const KEY_AUTOPLAY = "wave.autoplay";
+const KEY_RADIO_MODE = "wave.radioMode";
+const KEY_VOLUME = "wave.volume";
+const KEY_LIKED = "wave.liked";
+const KEY_LIKED_TRACKS = "wave.likedTracks";
+
+if (typeof window !== "undefined") migrateLegacyStorage();
 
 /** a real YouTube videoId: exactly 11 url-safe chars (mock catalog ids are "t01"-style) */
 const VIDEO_ID_RE = /^[\w-]{11}$/;
@@ -468,7 +484,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [autoplay, setAutoplay] = useState(() => {
     if (typeof window === "undefined") return true;
     try {
-      return localStorage.getItem("dhun.autoplay") !== "off";
+      return readMigrated(KEY_AUTOPLAY) !== "off";
     } catch {
       return true;
     }
@@ -476,7 +492,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [radioMode, setRadioModeState] = useState<RadioMode>(() => {
     if (typeof window === "undefined") return "all";
     try {
-      const v = localStorage.getItem("dhun.radioMode");
+      const v = readMigrated(KEY_RADIO_MODE);
       return v && /^(all|familiar|discover|party|lang:.+)$/.test(v) ? (v as RadioMode) : "all";
     } catch {
       return "all";
@@ -493,7 +509,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [volume, setVolumeState] = useState(() => {
     if (typeof window === "undefined") return 1;
     try {
-      const v = Number(localStorage.getItem("dhun.volume"));
+      const v = Number(readMigrated(KEY_VOLUME));
       return Number.isFinite(v) && v > 0 && v <= 1 ? v : 1;
     } catch {
       return 1;
@@ -1679,6 +1695,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               // exclusively to the engine truth-sync (>15% off / preview caps).
               t = { ...t, id: pick.id, duration: t.duration > 30 ? t.duration : pick.duration || t.duration };
               setQueue((q) => q.map((x) => (x.id === track.id ? { ...x, id: t.id, duration: t.duration } : x)));
+              // W7 (edge cases): register the mock → resolved alias so earlier
+              // mock-id taste events fold into this resolved identity's weight
+              // row instead of splitting it across two keys.
+              writeAlias(track.id, t.id);
             }
           } catch {
             /* keep mock id — engines will handle/fallback */
@@ -2453,7 +2473,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       setVolumeState(v);
       volumeRef.current = v;
       try {
-        localStorage.setItem("dhun.volume", String(v));
+        localStorage.setItem(KEY_VOLUME, String(v));
       } catch {
         /* private mode */
       }
@@ -2496,7 +2516,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // that denies sound falls back to the embed's muted autoplay (the first tap
   // restores audio) instead of parking the song. Only a session that was PAUSED
   // returns paused, still holding its exact second.
-  const SESSION_KEY = "dhun.session";
+  const SESSION_KEY = "wave.session";
   const sessionSave = useCallback(() => {
     const cur = currentRef.current;
     const q = queueRef.current;
@@ -2560,7 +2580,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     restoredRef.current = true;
     let s: { v?: number; at?: number; queue?: QTrack[]; index?: number; playingFrom?: string | null; position?: number; playing?: boolean; streamUrl?: unknown } | null = null;
     try {
-      s = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "null");
+      s = JSON.parse(readMigrated(SESSION_KEY) ?? "null");
     } catch {
       s = null;
     }
@@ -3066,7 +3086,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     setAutoplay((a) => {
       const n = !a;
       try {
-        localStorage.setItem("dhun.autoplay", n ? "on" : "off");
+        localStorage.setItem(KEY_AUTOPLAY, n ? "on" : "off");
       } catch {}
       return n;
     });
@@ -3079,7 +3099,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       radioModeRef.current = m;
       setRadioModeState(m);
       try {
-        localStorage.setItem("dhun.radioMode", m);
+        localStorage.setItem(KEY_RADIO_MODE, m);
       } catch {}
       const i = queueIndexRef.current;
       radioEpochRef.current++; // in-flight appends from the old flavor are discarded
@@ -3099,14 +3119,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (liking) n.add(id);
       else n.delete(id);
       try {
-        localStorage.setItem("dhun.liked", JSON.stringify([...n]));
+        localStorage.setItem(KEY_LIKED, JSON.stringify([...n]));
       } catch {}
       // keep the full-track snapshot store in sync (drives the Liked view)
       setLikedTracks((prev) => {
         const without = prev.filter((x) => x.id !== id);
         const next = liking ? (t ? [{ ...t }, ...without] : without) : without;
         try {
-          localStorage.setItem("dhun.likedTracks", JSON.stringify(next.slice(0, 500)));
+          localStorage.setItem(KEY_LIKED_TRACKS, JSON.stringify(next.slice(0, 500)));
         } catch {}
         return next;
       });
@@ -3130,9 +3150,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // restore likes + their snapshots after mount — post-hydration update, never a first-render mismatch
   useEffect(() => {
     try {
-      const arr = JSON.parse(localStorage.getItem("dhun.liked") ?? "[]");
+      const arr = JSON.parse(readMigrated(KEY_LIKED) ?? "[]");
       if (Array.isArray(arr)) setLikedIds(new Set(arr.filter((x): x is string => typeof x === "string")));
-      const lt = JSON.parse(localStorage.getItem("dhun.likedTracks") ?? "[]");
+      const lt = JSON.parse(readMigrated(KEY_LIKED_TRACKS) ?? "[]");
       if (Array.isArray(lt)) {
         setLikedTracks(lt.filter((x: unknown): x is Track => !!x && typeof x === "object" && typeof (x as Track).id === "string"));
       }
