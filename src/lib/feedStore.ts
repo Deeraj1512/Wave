@@ -24,12 +24,13 @@
 import { colorFor } from "./data";
 import {
   recentPlays,
-  radioSeed,
   topArtists,
   seededRandom,
   seededShuffle,
   type RecentPlay,
 } from "./history";
+import { personalRadioSeed } from "./tasteEngine/seeds";
+import { tasteWeights } from "./tasteEngine/score";
 import { radioApi, searchApi } from "./api";
 import {
   strictLangFilter,
@@ -131,10 +132,20 @@ function playsToNum(p: string): number {
 }
 
 /**
- * The listener's language weights, derived from their OWN play history matched
- * against the live catalog's lang data. Weighted by play count + recency.
+ * The listener's language weights. Phase 2 (spec 2.3): the taste engine's
+ * language map answers FIRST (momentum-decayed sums of the positive events
+ * each language actually earned — plays, completions, likes), so weights
+ * follow real listening day-by-day; when the engine has no data yet the old
+ * catalog-matching path (play counts matched against the live catalog's lang
+ * data, weighted by count + recency) still answers unchanged.
  */
 function historyLangWeights(plays: RecentPlay[], catalog: Track[]): Map<string, number> {
+  try {
+    const w = tasteWeights();
+    if (w.langs.size > 0) return new Map(w.langs);
+  } catch {
+    /* engine unavailable — the catalog-matching path below answers */
+  }
   const langById = new Map<string, Lang>();
   const langByKey = new Map<string, Lang>();
   for (const t of catalog) {
@@ -287,7 +298,7 @@ async function buildFeed(): Promise<void> {
     const feedL = feedLangs();
 
     // ── pools (parallel: catalog + personal radio are independent) ──────────
-    const seedInfo = radioSeed();
+    const seedInfo = personalRadioSeed();
     const [discPool, radioPool] = await Promise.all([
       catalogTracks().catch(() => [] as Track[]),
       seedInfo

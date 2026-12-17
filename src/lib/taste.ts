@@ -30,6 +30,7 @@ import type { Lang, Track } from "./types";
 import { detectTrackLang, trackLangOf } from "./langs";
 import { getProfile, profileArtists } from "./profile";
 import { recentPlays, topArtists } from "./history";
+import { combine, tasteWeights } from "./tasteEngine/score";
 
 // ── rule 1: the feed's language set (STRICT) ─────────────────────────────────
 
@@ -44,7 +45,9 @@ export function feedLangs(): Lang[] {
   const p = getProfile();
   if (p && !p.skipped && p.langs.length > 0) return [...p.langs];
   try {
-    const counts = new Map<string, number>();
+    // (Phase 2 hygiene: keyed by Lang so the returned array types exactly —
+    // this pre-existing strict-mode error is fixed here, no behavior change)
+    const counts = new Map<Lang, number>();
     for (const e of recentPlays(60)) {
       const l = (e.lang as Lang | undefined) ?? detectTrackLang({ title: e.title });
       if (!l) continue;
@@ -147,14 +150,45 @@ export function tasteOrder<T extends { title: string; album?: string; artist: st
   });
 }
 
-/** Familiar artists = onboarding picks ∪ history top artists (lowercased). */
+/**
+ * Familiar artists — the set every "do I know this artist?" check consults
+ * (tasteOrder lanes, familiarBoost, api.ts tasteRank). Three sources (Phase
+ * 2, spec 2.3 — fixes the search inconsistency W9 where search ranked by
+ * history only while radio boosted by profile only):
+ *   1. the onboarding profile's picks,
+ *   2. artists with a POSITIVE blended taste weight > 0.5 (earned by actual
+ *      listening — a like or a few completions put an artist here instantly),
+ *   3. the top of history.topArtists (taste-weighted, count-fallback).
+ * Every name is registered BOTH plain-lowercased and diacritic-folded so all
+ * matcher styles (plain toLowerCase keys, NFD-folded keys) hit consistently.
+ */
 export function familiarSet(): Set<string> {
   const s = new Set<string>();
+  const push = (a: string) => {
+    const n = (a || "").trim();
+    if (!n) return;
+    const plain = n.toLowerCase();
+    if (plain) s.add(plain);
+    const folded = n.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    if (folded) s.add(folded);
+  };
   try {
-    for (const a of profileArtists()) s.add(a.split(",")[0].trim().toLowerCase());
-    for (const a of topArtists(10)) s.add(a.trim().toLowerCase());
+    for (const a of profileArtists()) push(a.split(",")[0]);
   } catch {
-    /* no profile / no history yet */
+    /* no profile yet */
+  }
+  try {
+    const w = tasteWeights();
+    for (const row of w.artists.values()) {
+      if (row.name && combine(row, "blended") > 0.5) push(row.name);
+    }
+  } catch {
+    /* engine unavailable */
+  }
+  try {
+    for (const a of topArtists(10)) push(a);
+  } catch {
+    /* no history yet */
   }
   return s;
 }

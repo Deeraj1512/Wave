@@ -6,12 +6,15 @@
  * Every track start funnels through one player hook, which calls recordPlay().
  * Entries persist in localStorage (last ~120 plays, play counts). From this we derive:
  *  - recentPlays()   → "Pick up where you left off" / "Jump back in"
- *  - topArtists()    → personalized artists shelf
- *  - radioSeed()     → "Because you listened to …" (needs a real videoId)
+ *  - topArtists()    → personalized artists shelf (taste-weighted since Phase 2)
+ *  (the personal RADIO SEED moved to tasteEngine/seeds.ts — personalRadioSeed())
  *
  * Refresh variety: a per-mount random seed drives a stable-in-session Fisher-Yates,
  * so shelves reshuffle on every page load (like YTM Quick picks / Spotify home).
  */
+
+import { tasteWeights, topWeighted } from "./tasteEngine/score";
+import { fold as tasteFold } from "./tasteEngine/store";
 
 export interface HistoryEntry {
   id: string; // real videoId when known; mock seed ids tolerated but never used as radio seeds
@@ -116,33 +119,52 @@ export function recentPlays(limit = 10): RecentPlay[] {
   return out;
 }
 
-/** Most-played primary artists, weighted by count + recency. */
+/**
+ * Most-played artists, now TASTE-AWARE (Phase 2, spec 2.3): the artists are
+ * ranked by their blended taste weight (momentum + longterm decay of the
+ * play/skip/like events they earned), so a week of heavy listening promotes
+ * an artist long before play counts catch up, and an artist the user has
+ * been SKIPPING sinks. When the engine has no weights yet (fresh install,
+ * store still hydrating, private mode before the first mirror) the old
+ * count+recency path answers, and it also pads the tail when the weighted
+ * top is thinner than `limit`.
+ */
 export function topArtists(limit = 8): string[] {
-  const score = new Map<string, number>();
-  const now = Date.now();
-  for (const e of all()) {
-    const a = e.artist.split(",")[0].trim();
-    if (!a) continue;
-    const recency = 1 + 0.5 * Math.max(0, 1 - (now - e.at) / (7 * 864e5)); // +0..0.5 within a week
-    score.set(a, (score.get(a) ?? 0) + e.n * recency);
+  const out: string[] = [];
+  try {
+    const w = tasteWeights();
+    if (w.artists.size > 0) {
+      for (const row of topWeighted(w.artists, "blended", limit)) {
+        if (row.name && row.score > 0) out.push(row.name);
+      }
+    }
+  } catch {
+    /* engine unavailable — the count-based path below answers */
   }
-  return [...score.entries()].sort((x, y) => y[1] - x[1]).slice(0, limit).map(([a]) => a);
+  if (out.length < limit) {
+    const seen = new Set(out.map((a) => tasteFold(a)));
+    const score = new Map<string, number>();
+    const now = Date.now();
+    for (const e of all()) {
+      const a = e.artist.split(",")[0].trim();
+      if (!a) continue;
+      if (seen.has(tasteFold(a))) continue;
+      const recency = 1 + 0.5 * Math.max(0, 1 - (now - e.at) / (7 * 864e5)); // +0..0.5 within a week
+      score.set(a, (score.get(a) ?? 0) + e.n * recency);
+    }
+    for (const a of [...score.entries()].sort((x, y) => y[1] - x[1]).map(([a]) => a)) {
+      out.push(a);
+      if (out.length >= limit) break;
+    }
+  }
+  return out.slice(0, limit);
 }
 
 /**
- * Best seed for a "Because you listened to …" radio: real videoId only,
- * ranked by play count with recency decay. Returns the entry or null.
+ * (Phase 2) radioSeed() moved to tasteEngine/seeds.ts as personalRadioSeed()
+ * — the audit (§7.1) retired the play-count-only seed: the personal radio
+ * now seeds from the blended taste weights with the same fallback shape.
  */
-export function radioSeed(): HistoryEntry | null {
-  const now = Date.now();
-  return (
-    all()
-      .filter((e) => /^[\w-]{11}$/.test(e.id))
-      .map((e) => ({ e, w: e.n * (1 + Math.max(0, 1 - (now - e.at) / (3 * 864e5))) }))
-      .sort((a, b) => b.w - a.w)
-      .map(({ e }) => e)[0] ?? null
-  );
-}
 
 // ── Refresh-variety randomizer (stable within a mount) ─────────────────────────
 

@@ -14,13 +14,25 @@
 import type { Track, Lang } from "./types";
 import { colorFor } from "./data";
 import { detectTrackLang, inferLiveLang, guessLangFromWords, trackLangOf } from "./langs";
-import { recentPlays, topArtists } from "./history";
+import { recentPlays } from "./history";
+import { familiarSet } from "./taste";
 import { rankedTasteLangs } from "./profile";
 
 /** True inside the Capacitor Android/iOS shell (APK), false in any browser. */
 export const IS_NATIVE: boolean =
   typeof window !== "undefined" &&
   !!(window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.();
+
+/**
+ * The active search query (Phase 2, spec 2.2g): every search entry point
+ * below stamps the query it ran, and the player's play_start funnel reads it
+ * once to emit the `search_lead` taste event for the playback a result tap
+ * starts (consume-once — the next play_start clears it). Lives here so the
+ * search SCREEN needs no changes at all: the results on screen always come
+ * from the last executed search, so stamping at search time attributes every
+ * tap correctly.
+ */
+export const lastSearchQueryRef: { current: string | null } = { current: null };
 
 export interface ApiTrack {
   videoId: string;
@@ -153,14 +165,6 @@ function detectLang(t: ApiTrack): Track["lang"] {
 
 // ── taste re-ranking (the "results follow MY taste" rule) ───────────────────
 
-function foldName(s: string): string {
-  return (s || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
-}
-
 /**
  * The listener's language profile — how many plays went to each language
  * (recent history, play-count weighted), PLUS the onboarding profile's picks
@@ -254,7 +258,11 @@ export function isBrowseQuery(q: string): boolean {
 export function tasteRank(tracks: Track[], rels: number[], opts?: { browse?: boolean }): Track[] {
   try {
     const browse = !!opts?.browse;
-    const fam = new Set(topArtists(10).map((a) => foldName(a)).filter(Boolean));
+    // Phase 2 (spec 2.3 / W9): search now consults the SAME familiar set as
+    // the radio path — profile picks ∪ blended-weight artists ∪ top artists —
+    // instead of the raw localStorage top-10, so liking a song promotes its
+    // artist in search immediately.
+    const fam = familiarSet();
     const langW = tasteLangWeights();
     if (fam.size === 0 && langW.size === 0) return tracks;
     // batch20: rel carries TEXT match only (exact 1800 ≫ startsWith 1300 ≫ includes
@@ -304,6 +312,7 @@ export function tasteRank(tracks: Track[], rels: number[], opts?: { browse?: boo
 }
 
 export async function searchApi(q: string, signal?: AbortSignal): Promise<Track[]> {
+  lastSearchQueryRef.current = q.trim() || null;
   const relsOf = (d: SearchResponse) => d.tracks.map((t) => t.rel ?? 0);
   if (IS_NATIVE) {
     // APK: no backend — run the identical originals-only YTM search in-process.
@@ -337,6 +346,7 @@ export async function searchFullApi(
   cursor: string | null;
   correction: SearchCorrection | null;
 }> {
+  lastSearchQueryRef.current = q.trim() || null;
   const pack = (d: SearchResponse) => ({
     tracks: tasteRank(d.tracks.map(mapApiTrack), d.tracks.map((t) => t.rel ?? 0), { browse: isBrowseQuery(q) }),
     albums: d.albums ?? [],
@@ -364,6 +374,7 @@ export async function searchMoreApi(
   cursor: string,
   signal?: AbortSignal
 ): Promise<{ tracks: Track[]; cursor: string | null }> {
+  lastSearchQueryRef.current = q.trim() || null;
   const page = (tracks: ApiTrack[], next: string | null) => ({
     tracks: tasteRank(tracks.map(mapApiTrack), tracks.map((t) => t.rel ?? 0), { browse: isBrowseQuery(q) }),
     cursor: next,
