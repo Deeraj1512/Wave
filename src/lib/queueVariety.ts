@@ -148,3 +148,141 @@ export function filterFresh(tracks: Track[], minKeep = 6): Track[] {
 export function isStaleSession(savedAt: unknown): boolean {
   return typeof savedAt === "number" && Date.now() - savedAt > QUEUE_STALE_MS;
 }
+
+// ── the 12-hour bucket rotation ──────────────────────────────────────────────
+//
+// filterFresh solved "yesterday's queue must not return tomorrow" for songs the
+// listener actually HEARD — but YouTube's mix list is FIXED per seed: a pool
+// always carries the same ~50 songs in the same order, so songs that were never
+// played came back forever (they are never "heard", so filterFresh never
+// excludes them, and the deterministic re-ranking reproduced the identical
+// block). bucketRotate() is the missing half: EVERY fetched pool is
+// re-permuted per 12-hour bucket — stable inside the window (the queue keeps
+// its flow while you listen), genuinely different after it (the never-played
+// tail of the fixed mix finally rotates). The permutation is not a bare
+// shuffle: it is FUSED with the song's mood/artist match against the seed and
+// the listener's taste weights, so rotation reshuffles the tail without
+// ever burying the songs that actually fit the moment.
+
+/** One rotation bucket = 12 hours. Epoch-aligned: stable within the window,
+ *  hard-switches after it (no timers, no storage — the clock is the state). */
+export const BUCKET_MS = 12 * 60 * 60 * 1000; // 12h
+
+/** The bucket the given instant (default: now) falls into. Exported so tests
+ *  and the device checks can pin a bucket and assert stability across it. */
+export function currentBucket(at: number = Date.now()): number {
+  return Math.floor(at / BUCKET_MS);
+}
+
+/** FNV-1a 32-bit — small, fast, dependency-free string hash for PRNG seeding. */
+function hash32(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/** mulberry32 — deterministic 32-bit PRNG; same seed ⇒ same sequence, so the
+ *  same bucket always permutes the same pool into the same order. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Local name fold (artist comparisons): lowercase, strip everything that is
+ *  not a letter or digit. Kept local so this module stays dependency-free. */
+function foldName(s: string): string {
+  return (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** Does `artist` (a credit string, possibly "A & B, C") include `name`? */
+function creditHas(artist: string, name: string): boolean {
+  const f = foldName(name);
+  if (!f) return false;
+  return artist.split(/[,;&]/).some((a) => {
+    const fa = foldName(a);
+    return fa === f || (f.length > 3 && fa.includes(f));
+  });
+}
+
+/** Meaningful title tokens (≥4 letters, deduped) for the mood-affinity blend. */
+function titleTokens(title: string): string[] {
+  const stop = new Set(["song", "songs", "video", "official", "music", "feat", "lyrics", "remix", "version", "audio", "topic"]);
+  const out = new Set<string>();
+  for (const w of (title ?? "").toLowerCase().split(/[^a-z]+/)) {
+    if (w.length >= 4 && !stop.has(w)) out.add(w);
+  }
+  return [...out];
+}
+
+export interface BucketRotateOpts {
+  /** the seed's artist credit — artist-matched songs ride the front */
+  seedArtist?: string;
+  /** the seed's title — its tokens define the "mood" affinity */
+  seedTitle?: string;
+  /** per-track blended taste weight (0 = no signal); caller-supplied so this
+   *  module stays decoupled from the taste engine's cache lifecycle */
+  taste?: (t: Track) => number;
+}
+
+/**
+ * Re-permute a fetched radio pool for the CURRENT 12-hour bucket.
+ *
+ * Deterministic: same pool + same bucket ⇒ the exact same order (the queue
+ * keeps its flow inside the window); a new bucket reseeds the permutation ⇒ a
+ * genuinely different block (the fixed mix's never-played tail rotates).
+ * Order = blended score: taste weight (listener) + artist affinity (seed) +
+ * title-token mood affinity (seed), with bucket-seeded jitter breaking the
+ * ties — then a light artist-spread pass so the front of the block does not
+ * stack one artist. Never throws; a ≤1 track pool passes through untouched.
+ */
+export function bucketRotate(pool: Track[], opts: BucketRotateOpts = {}): Track[] {
+  if (!Array.isArray(pool) || pool.length <= 1) return pool;
+  try {
+    const bucket = currentBucket();
+    const rnd = mulberry32(hash32(`wave.bucket.${bucket}`) ^ hash32(pool.map((t) => t.id).join("|")));
+    const seedArtist = opts.seedArtist ?? "";
+    const seedTokens = new Set(titleTokens(opts.seedTitle ?? ""));
+    const tasteOf = typeof opts.taste === "function" ? opts.taste : () => 0;
+
+    // per-track blended score, in pool order (deterministic jitter per index)
+    const scored = pool.map((t, i) => {
+      const jitter = rnd();
+      const artistHit = seedArtist && creditHas(t.artist, seedArtist.split(",")[0] ?? "") ? 1 : 0;
+      const toks = titleTokens(t.title);
+      const overlap = seedTokens.size === 0 ? 0 : toks.filter((w) => seedTokens.has(w)).length / Math.max(3, seedTokens.size);
+      const taste = Math.max(-1, Math.min(2, Number(tasteOf(t)) || 0));
+      const score = taste * 2 + artistHit * 1 + overlap * 0.6 + jitter * 1.2;
+      return { t, score, artist: foldName(t.artist.split(",")[0] ?? "") };
+    });
+    scored.sort((a, b) => b.score - a.score);
+
+    // light artist-spread: no artist twice within any 3-song window while an
+    // alternative exists nearby (scan the first 8 candidates for one whose
+    // artist differs from BOTH of the last two placed — deep enough to break
+    // the fixed mix's same-artist clusters, shallow enough to preserve the
+    // blended order's locality)
+    const out: Track[] = [];
+    const taken = scored.slice();
+    while (taken.length > 0) {
+      const pickIdx = (() => {
+        const last2 = out.slice(-2).map((t) => foldName(t.artist.split(",")[0] ?? ""));
+        for (let i = 0; i < Math.min(8, taken.length); i++) {
+          if (!last2.includes(taken[i].artist)) return i;
+        }
+        return 0; // window genuinely saturated — take the best anyway
+      })();
+      out.push(taken.splice(pickIdx, 1)[0].t);
+    }
+    return out;
+  } catch {
+    return pool; // rotation is a re-ordering — never break the queue over it
+  }
+}

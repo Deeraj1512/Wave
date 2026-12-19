@@ -2,12 +2,13 @@
 
 /**
  * Home feed — two sources only: YOUR data (history, likes) and the live server.
- * Layout (Phase 3 reorder, same components throughout): chips → Jump back in
- * (row list) → Quick picks (3×3 Speed dial matrix) → Made for you (onboarding
- * artists) → Radio (YOUR onboarding-picked artists ONLY — nobody else) →
- * Heavy rotation (row list) → More to explore (paged 4-row lists — now the
- * discovery blend, with the "More like" lane woven in; no separate section) →
- * Listen again (vertical list of rows, last).
+ * Layout (batch reorder — the user's exact shelf order): chips → More to
+ * explore (paged 4-row lists — the discovery blend, with the "More like" lane
+ * woven in; FIRST, per the user's dictate) → Quick picks (3×3 Speed dial
+ * matrix) → Jump back in → Made for you (onboarding artists) → Radio (YOUR
+ * onboarding-picked artists ONLY — nobody else) → Heavy rotation → Listen
+ * again. Jump back in, Heavy rotation and Listen again share the SAME
+ * 4-rows-per-page side-swipe carousel as More to explore.
  * Removed on the user's directive: Mixed for you, Trending, Liked songs.
  * No greeting header — the feed itself is the hello (user's call).
  *
@@ -191,7 +192,7 @@ function RadioShelf({ onArtist }: { onArtist: (name: string) => void }) {
 
   useEffect(() => {
     // defer out of the effect body (react-compiler: no sync setState in effects)
-    const id = setTimeout(() => setArtists(radioArtists(10)), 0);
+    const id = setTimeout(() => setArtists(radioArtists(24)), 0);
     return () => clearTimeout(id);
   }, []);
 
@@ -383,7 +384,8 @@ export function HomeScreen() {
 
   return (
     <div className="space-y-10 pb-8">
-      {/* Mood chips — the feed opens straight into the filter chips, YTM-style */}
+      {/* Mood chips — the feed opens straight into the filter chips, YTM-style.
+          They swap the content of the FIRST shelf (More to explore) below. */}
       <div className="no-scrollbar -mx-1 flex gap-2 overflow-x-auto px-1 pt-2">
         {MOOD_CHIPS.map((m) => (
           <button
@@ -401,21 +403,34 @@ export function HomeScreen() {
         ))}
       </div>
 
-      {/* Jump back in — the recency×taste replay shelf (Phase 3): the same
-          row list as Listen again, ranked by blended taste weight + exponential
-          recency with a time-of-day boost. Frozen at build time; absent when
-          the snapshot has nothing for it (cold start). */}
-      {jumpBack.length > 0 && (
-        <section aria-label="Jump back in">
-          <div className="mb-4 px-1">
-            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">Jump back in</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">Pick up where you left off</p>
+      {/* More to explore — FIRST (the user's exact order). YTM's paged list
+          shelf: the discovery blend — re-sourced daily, taste-ranked,
+          artist-diverse, disjoint from every other shelf, with the "More like"
+          lane woven in. 4 song rows per page, swipe left for the next 4, pill
+          page dots below. Mood-chip taps swap this shelf's content for the
+          mix. Hidden entirely when the build came back empty. */}
+      {(shownFresh === null || shownFresh.length > 0) && (
+        <section aria-label={shownLabel}>
+          <div className="mb-4 flex items-center justify-between px-1">
+            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">{shownLabel}</h2>
+            {shownFresh !== null && shownFresh.length > 0 && (
+              <button
+                onClick={() => shownFresh[0] && playTrack(shownFresh[0], shownFresh, shownLabel)}
+                className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-foreground/90 transition hover:bg-surface-2"
+              >
+                <Play className="h-4 w-4" /> Play all
+              </button>
+            )}
           </div>
-          <div className="space-y-2">
-            {jumpBack.map((t) => (
-              <QuickPick key={t.id} track={t} />
-            ))}
-          </div>
+          {shownFresh === null ? (
+            <div className="space-y-2">
+              {[...Array(4)].map((_, i) => (
+                <div key={i} className="h-16 animate-pulse rounded-lg bg-surface-2" />
+              ))}
+            </div>
+          ) : (
+            <ExplorePages tracks={shownFresh} label={shownLabel} />
+          )}
         </section>
       )}
 
@@ -437,6 +452,21 @@ export function HomeScreen() {
         </section>
       )}
       {qp === null && <SkelQuickPicks />}
+
+      {/* Jump back in — the recency×taste replay shelf (Phase 3), ranked by
+          blended taste weight + exponential recency with a time-of-day boost.
+          Now the SAME 4-rows-per-page side-swipe carousel as More to explore
+          (batch). Frozen at build time; absent when the snapshot has nothing
+          for it (cold start). */}
+      {jumpBack.length > 0 && (
+        <section aria-label="Jump back in">
+          <div className="mb-4 px-1">
+            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">Jump back in</h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">Pick up where you left off</p>
+          </div>
+          <ExplorePages tracks={jumpBack} label="Jump back in" />
+        </section>
+      )}
 
       {/* Made for you — the onboarding-picks shelf, placed just BELOW Quick
           picks (user's exact placement). undefined = building (skeleton, but a
@@ -476,55 +506,22 @@ export function HomeScreen() {
       <RadioShelf onArtist={(n) => goToArtist(n)} />
 
       {/* Heavy rotation — the artists you keep coming back to (Phase 3): their
-          best tracks interleaved round-robin, the same row list as Listen
-          again. Frozen at build time; absent when there is no rotation yet. */}
+          best tracks interleaved round-robin. Now the SAME 4-rows-per-page
+          side-swipe carousel as More to explore (batch). Frozen at build time;
+          absent when there is no rotation yet. */}
       {rotation.length > 0 && (
         <section aria-label="Heavy rotation">
           <div className="mb-4 px-1">
             <h2 className="text-xl font-medium text-foreground sm:text-[22px]">Heavy rotation</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">The artists you keep coming back to</p>
           </div>
-          <div className="space-y-2">
-            {rotation.map((t) => (
-              <QuickPick key={t.id} track={t} />
-            ))}
-          </div>
+          <ExplorePages tracks={rotation} label="Heavy rotation" />
         </section>
       )}
 
-      {/* More to explore — YTM's paged list shelf (Phase 3: now the discovery
-          blend — re-sourced daily, taste-ranked, artist-diverse, disjoint from
-          every shelf above, with the "More like" lane woven in): 4 song rows
-          per page, swipe left for the next 4, pill page dots below. Mood-chip
-          taps still swap this shelf's content for the mix. Hidden entirely
-          when the build came back empty. */}
-      {(shownFresh === null || shownFresh.length > 0) && (
-        <section aria-label={shownLabel}>
-          <div className="mb-4 flex items-center justify-between px-1">
-            <h2 className="text-xl font-medium text-foreground sm:text-[22px]">{shownLabel}</h2>
-            {shownFresh !== null && shownFresh.length > 0 && (
-              <button
-                onClick={() => shownFresh[0] && playTrack(shownFresh[0], shownFresh, shownLabel)}
-                className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-foreground/90 transition hover:bg-surface-2"
-              >
-                <Play className="h-4 w-4" /> Play all
-              </button>
-            )}
-          </div>
-          {shownFresh === null ? (
-            <div className="space-y-2">
-              {[...Array(4)].map((_, i) => (
-                <div key={i} className="h-16 animate-pulse rounded-lg bg-surface-2" />
-              ))}
-            </div>
-          ) : (
-            <ExplorePages tracks={shownFresh} label={shownLabel} />
-          )}
-        </section>
-      )}
-
-      {/* Listen again — real history, as a LIST of rows (the user's exact ask:
-          list type, not the square-box shelf). FROZEN at build time — a play
+      {/* Listen again — real history. LAST in the shelf order (the user's
+          exact dictate) and now the SAME 4-rows-per-page side-swipe carousel
+          as the other replay shelves (batch). FROZEN at build time — a play
           during this session never shuffles it; the next app open rebuilds it
           from the latest history. */}
       {leftOff.length > 0 && (
@@ -533,11 +530,7 @@ export function HomeScreen() {
             <h2 className="text-xl font-medium text-foreground sm:text-[22px]">Listen again</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">Your recent plays, one tap away</p>
           </div>
-          <div className="space-y-2">
-            {leftOff.map((t) => (
-              <QuickPick key={t.id} track={t} />
-            ))}
-          </div>
+          <ExplorePages tracks={leftOff} label="Listen again" />
         </section>
       )}
     </div>

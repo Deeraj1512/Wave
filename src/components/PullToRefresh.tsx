@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { refreshFeed, subscribeFeed } from "@/lib/feedStore";
 
 /**
  * Chrome-style pull-to-refresh, built for Wave's WebView shell (works in the
@@ -11,10 +12,11 @@ import { useEffect } from "react";
  *    its top, dragged DOWN (not sideways), becomes a pull;
  *  • a rubber-banded arc indicator slides in from under the status bar — past
  *    the threshold it locks (Wave accent + a haptic tick) and releasing
- *    reloads the app;
- *  • the reload is safe for playback: the session restore in player.tsx
- *    re-arms the last track at its saved second, and the APK WebView allows
- *    autoplay — so a playing song keeps flowing through the refresh.
+ *    refreshes the feed;
+ *  • the refresh REBUILDS THE FEED IN PLACE (batch: refreshFeed() from the
+ *    feed store) — the old behavior reloaded the whole WebView, which tore
+ *    playback down and gapped the music mid-song. No reload now: the snapshot
+ *    swaps under the playing audio and the song keeps flowing.
  *
  * Overlays (full player, ⋮ menus, mini bar) are marked `data-wave-ptr-ignore`
  * and never trigger a refresh. Native overscroll stretch/glow is disabled in
@@ -161,8 +163,35 @@ export function PullToRefresh() {
         host.style.opacity = "1";
         host.style.transform = `translateY(${(lastOffset - 34).toFixed(1)}px)`;
         svg.classList.add("wave-ptr-spin");
-        // a beat so the spinning state is visible, then refresh
-        window.setTimeout(() => window.location.reload(), 220);
+        // a beat so the spinning state is visible, then rebuild the feed IN
+        // PLACE — no full-page reload: the snapshot swaps under the playing
+        // audio and playback never gaps (batch). The spinner hides the moment
+        // the rebuilt feed lands (one subscription tick), capped at 1.5 s so
+        // a slow build can never leave the arc hanging on screen.
+        window.setTimeout(() => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            try {
+              off();
+            } catch {
+              /* already torn down */
+            }
+            svg.classList.remove("wave-ptr-spin");
+            hide();
+            reset();
+            reloading = false;
+          };
+          const off = subscribeFeed(finish);
+          try {
+            refreshFeed(); // never fired by playback — the store collapses overlaps
+          } catch {
+            finish();
+            return;
+          }
+          window.setTimeout(finish, 1500);
+        }, 220);
       } else if (wasPull) {
         hide();
       }

@@ -85,29 +85,6 @@ export const ONBOARDING_ARTISTS: Record<string, string[]> = {
 };
 
 /**
- * Curated cold-start artists, per language. Retired from the Radio shelf — the
- * shelf is profile-picks-only now — kept only as a reference list.
- */
-export const DEFAULT_RADIO_ARTISTS: Array<{ name: string; lang: string }> = [
-  { name: "Arijit Singh", lang: "Hindi" },
-  { name: "Sid Sriram", lang: "Telugu" },
-  { name: "Anirudh Ravichander", lang: "Tamil" },
-  { name: "Shreya Ghoshal", lang: "Hindi" },
-  { name: "A.R. Rahman", lang: "Tamil" },
-  { name: "S. P. Balasubrahmanyam", lang: "Telugu" },
-  { name: "Devi Sri Prasad", lang: "Telugu" },
-  { name: "Yuvan Shankar Raja", lang: "Tamil" },
-  { name: "Diljit Dosanjh", lang: "Punjabi" },
-  { name: "AP Dhillon", lang: "Punjabi" },
-  { name: "Vijay Prakash", lang: "Kannada" },
-  { name: "Ananya Bhat", lang: "Kannada" },
-  { name: "K. S. Chithra", lang: "Malayalam" },
-  { name: "Shaan Rahman", lang: "Malayalam" },
-  { name: "Anupam Roy", lang: "Bengali" },
-  { name: "Pritam", lang: "Hindi" },
-];
-
-/**
  * The onboarding candidate grid for one language — up to `limit` names.
  */
 export function onboardArtists(lang: string, limit = 16): string[] {
@@ -195,13 +172,15 @@ export async function similarArtistNames(seed: string, limit = 8): Promise<strin
 }
 
 /**
- * The Radio shelf's artist list — up to `limit` names. The listener's own
- * onboarding picks ONLY, in pick order. No history fill, no curated defaults:
- * the user's exact directive is that the Radio section shows the artists THEY
- * selected and nobody else. No profile / skipped onboarding → an empty list
- * (the shelf simply doesn't render — an honest empty beats a random row).
+ * The Radio shelf's artist list — up to `limit` names (Home shows 24). The
+ * listener's own onboarding picks ONLY, in pick order. No history fill and NO
+ * curated defaults — the seeded cold-start list was deleted outright (batch)
+ * so no fixed list can ever answer this shelf again: a picked artist is here
+ * because the listener chose them, nobody else. No profile / skipped
+ * onboarding → an empty list (the shelf simply doesn't render — an honest
+ * empty beats a random row).
  */
-export function radioArtists(limit = 10): string[] {
+export function radioArtists(limit = 24): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const a of profileArtists()) {

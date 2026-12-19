@@ -6,10 +6,10 @@ import { audioUrlFor, radioApi, searchApi, IS_NATIVE, resolveNativeAudio, invali
 import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState, getNativeAudioProxy, type NativeQueueItem } from "./nativeBackground";
 import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang } from "./langs";
-import { rememberHeard, filterFresh, isStaleSession } from "./queueVariety";
+import { rememberHeard, filterFresh, isStaleSession, bucketRotate } from "./queueVariety";
 import { familiarSet } from "./taste";
-import { writeEvent, fold, writeAlias, type TasteEvent, type TasteEventKind } from "./tasteEngine/store";
-import { tasteWeights } from "./tasteEngine/score";
+import { writeEvent, fold, writeAlias, aliasKey, type TasteEvent, type TasteEventKind } from "./tasteEngine/store";
+import { tasteWeights, combine } from "./tasteEngine/score";
 import { buildSeedPool, type SeedSlot } from "./tasteEngine/seeds";
 import { setPreferredCodec, getPreferredQuality, isGateLikely } from "./yt/resolve";
 import { registerAudioElement, setCurrentAudioElement, isCorsCleanSrc, isEnhancerLive, setStreamInfo, fadeIn, enhancerSilentRisk } from "./audioEnhancer";
@@ -391,6 +391,26 @@ function familiarBoost(pool: Track[]): Track[] {
     return [...head, ...tail];
   } catch {
     return pool;
+  }
+}
+
+/**
+ * The per-track blended taste weight handed to bucketRotate() — 40% the track's
+ * own listening weight, 60% its primary artist's. Read from ONE tasteWeights()
+ * snapshot per fetch (the map is memoized upstream; re-computing per track
+ * would be waste), and wrapped so a cold/failed taste store simply scores 0 —
+ * rotation must never make a queue worse because taste was unavailable.
+ */
+function bucketTasteOf(): (t: Track) => number {
+  try {
+    const tw = tasteWeights();
+    return (t: Track): number => {
+      const tr = tw.tracks.get(t.id);
+      const ar = tw.artists.get(aliasKey(primaryArtist(t.artist)));
+      return (tr ? combine(tr) : 0) * 0.4 + (ar ? combine(ar) : 0) * 0.6;
+    };
+  } catch {
+    return () => 0;
   }
 }
 
@@ -1750,6 +1770,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const run = (async (): Promise<number> => {
       try {
         const tracks = await radioApi(t.id, { title: t.title, artist: t.artist });
+        // 12h bucket rotation (batch): YouTube's mix list is FIXED per seed —
+        // the same ~50 songs in the same order, forever. Rotate the fetched
+        // pool per bucket so the never-played tail genuinely changes after the
+        // window while the block stays stable inside it. Taste/artist/mood
+        // fusion keeps the front of the block matched to the seed and listener.
+        const rotated = bucketRotate(tracks, { seedArtist: t.artist, seedTitle: t.title, taste: bucketTasteOf() });
         const exclude = new Set(queueRef.current.map((x) => x.id));
         // same variety pipeline as the autoplay blocks — INCLUDING the hard
         // language barrier (this path used to skip it: menu-started radios
@@ -1758,7 +1784,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             filterFresh(
               balancedShuffle(
                 capArtists(
-                  relateBlock(t, tracks, langLockFor(t)).filter((x) => !exclude.has(x.id) && x.id !== t.id),
+                  relateBlock(t, rotated, langLockFor(t)).filter((x) => !exclude.has(x.id) && x.id !== t.id),
                   t.artist
                 )
               )
@@ -1856,9 +1882,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // order, taking each slot's share while skipping ids or base titles
         // another slot already took or the queue already holds.
         const haveBases = new Set(q.map((x) => baseTitle(x.title))); // blocks the same song in another language
+        // 12h bucket rotation (batch): EVERY fetched pool is re-permuted per
+        // bucket BEFORE the quota merge — a fixed per-seed mix stops meaning a
+        // fixed block: the never-played tail rotates while the window holds,
+        // fused with taste + the seed's artist/mood so fit still leads.
+        const tasteOf = bucketTasteOf();
         const fetchedSlots = fetchSlots.map((s, i) => {
           const r = settledPools[i];
-          return { slot: s, pool: r && r.status === "fulfilled" ? r.value : ([] as Track[]) };
+          return {
+            slot: s,
+            pool:
+              r && r.status === "fulfilled"
+                ? bucketRotate(r.value, { seedArtist: seedTrack.artist, seedTitle: seedTrack.title, taste: tasteOf })
+                : ([] as Track[]),
+          };
         });
         const liveSlots = fetchedSlots.filter((x) => x.pool.length > 0);
         const totalWeight = liveSlots.reduce((a, x) => a + x.slot.weight, 0);

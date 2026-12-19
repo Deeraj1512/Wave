@@ -19,6 +19,7 @@ import {
   type SearchCorrection,
 } from "@/lib/api";
 import { groupAlbums, registerAlbum } from "@/lib/albums";
+import { readMigrated, clearMigrated } from "@/lib/storageMigrate";
 import { recentPlays } from "@/lib/history";
 import { useToast } from "@/hooks/use-toast";
 import { usePlayer } from "@/lib/player";
@@ -26,12 +27,12 @@ import type { Track } from "@/lib/types";
 import { goToArtist } from "@/lib/goToArtist";
 import { AlbumView } from "./AlbumView";
 
-const RECENT_KEY = "dhun.recentSearches";
+const RECENT_KEY = "wave.recentSearches"; // legacy-key reads ride storageMigrate
 const RECENT_CAP = 8;
 
 function loadRecent(): string[] {
   try {
-    const arr = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
+    const arr = JSON.parse(readMigrated(RECENT_KEY) ?? "[]");
     if (!Array.isArray(arr)) return [];
     const raw = arr.filter((x): x is string => typeof x === "string" && x.length > 0);
     // Collapse progressive-typing chains ("ne","nena","nenani" → "nenani"):
@@ -711,7 +712,7 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
                 <button
                   onClick={() => {
                     try {
-                      localStorage.removeItem(RECENT_KEY);
+                      clearMigrated(RECENT_KEY); // clears the canonical key AND its legacy shadow
                     } catch {}
                     setRecent([]);
                   }}

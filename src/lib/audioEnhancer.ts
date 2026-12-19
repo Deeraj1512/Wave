@@ -137,21 +137,21 @@ function readPreset(): EqPreset {
 function readNorm(): boolean {
   try {
     const v = localStorage.getItem(NORM_KEY);
-    if (v === "0") return false;
+    if (v === "1") return true; // an explicit opt-in is kept forever
   } catch {
-    /* default on */
+    /* fall through to the default */
   }
-  return true;
+  return false; // batch: Normal loudness defaults OFF — processing is opt-in
 }
 
 function readEqOn(): boolean {
   try {
     const v = localStorage.getItem(EQ_ON_KEY);
-    if (v === "0") return false;
+    if (v === "1") return true; // an explicit opt-in is kept forever
   } catch {
-    /* default on */
+    /* fall through to the default */
   }
-  return true;
+  return false; // batch: Equalizer defaults OFF — the flat path is the default
 }
 
 function readBalance(): number {
