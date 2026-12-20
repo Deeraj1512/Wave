@@ -32,13 +32,14 @@ if h1 != h2:
 if len(b64) > 64000:
     fails.append("secret too big")
 
-# 3. gradle sanity: key lines present, braces balanced, no leftover versionCode 1
+# 3. gradle sanity: key lines present, braces balanced, version reset in place
 g = open("/home/z/my-project/android/app/build.gradle").read()
 checks = [
     ("signingConfigs block", "signingConfigs {" in g and "storeFile file(waveKeystorePath)" in g),
     ("release signingConfig", "signingConfig signingConfigs.release" in g),
-    ("env-driven versionCode", "ciRunNumber ? ciRunNumber.toInteger() : 1" in g),
-    ("old versionCode 1 gone", not re.search(r"^\s*versionCode 1\s*$", g, re.M)),
+    # version reset (user's ask): fixed versionCode 1, run-number ladder removed
+    ("versionCode reset to 1", re.search(r"^\s*versionCode 1\s*$", g, re.M) is not None),
+    ("run-number ladder removed", "ciRunNumber" not in g),
     ("applicationId unchanged", 'applicationId "com.deeraj.wave"' in g),
     ("lint safety", "checkReleaseBuilds false" in g),
 ]

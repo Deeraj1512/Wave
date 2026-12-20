@@ -9,7 +9,8 @@
  *   - the progressive language rule (foreign languages never flood the feed)
  *   - search re-ranking (profile languages get listening-weight, English stays
  *     at the bottom unless the user actually picked it)
- *   - radio/familiarBoost (picked artists are "familiar" from day one)
+ *   - the Familiar autoplay chip (picked artists are "familiar" from day one;
+ *     ordinary queues are vibe-only and never read the profile)
  *
  * localStorage "wave.profile.v1"; subscribe/version mirror history.ts so
  * components re-render when the profile is saved or retaken.

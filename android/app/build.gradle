@@ -2,7 +2,6 @@ apply plugin: 'com.android.application'
 
 // Wave release signing — CI provides these env vars (.github/workflows/android.yml).
 // Locally they are absent, so assembleDebug works exactly as before.
-def ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")
 def waveKeystorePath = System.getenv("WAVE_KEYSTORE_FILE")
 
 android {
@@ -12,9 +11,12 @@ android {
         applicationId "com.deeraj.wave"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        // Auto versioning: every CI build bumps the number (no manual edits needed)
-        versionCode ciRunNumber ? ciRunNumber.toInteger() : 1
-        versionName ciRunNumber ? "1.0.${ciRunNumber}" : "1.0"
+        // Version reset (the user's ask): the CI-run-number ladder reached ~119,
+        // so the counter is refreshed — fixed base version from here on.
+        // NOTE: installing this over an existing higher versionCode build needs a
+        // one-time uninstall of the old app first (Android blocks downgrades).
+        versionCode 1
+        versionName "1.0.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

@@ -17,9 +17,10 @@
  *
  * 2. VIBE MATCH — the block leads with the seed's own world: songs from the
  *    same movie/album (same soundtrack = same vibe), then the seed's
- *    artist/composer, then the related Mix. The listener's taste
- *    (familiarBoost — their most-played artists) reorders the front after
- *    the artist-spaced shuffle in the player.
+ *    artist/composer, then the related Mix. Nothing from the listener's
+ *    history is injected — the queue follows the SONG, not the charts
+ *    (the familiar-artist front-loading was removed; Familiar leaning exists
+ *    only in the queue's explicit Familiar chip, which the user picks).
  */
 
 import type { Lang, Track } from "./types";
