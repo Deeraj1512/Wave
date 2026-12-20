@@ -201,7 +201,7 @@ export function ExploreScreen() {
                   </div>
                 </div>
               ))
-            : chartRows?.map((t, i) => <TrackRow key={t.id} track={t} index={i + 1} radio showAlbum={false} label={`${active === "All" ? "Top charts" : `${active} top charts"}`} />)}
+            : chartRows?.map((t, i) => <TrackRow key={t.id} track={t} index={i + 1} radio showAlbum={false} label={`${active === "All" ? "Top charts" : `${active} top charts`}`} />)}
         </div>
         {!showSkeletons && !chartRows && !failed && (
           <p className="px-1 text-sm text-muted-foreground">No chart rows for this language right now.</p>
