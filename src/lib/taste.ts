@@ -32,7 +32,7 @@ import { getProfile, profileArtists } from "./profile";
 import { recentPlays, topArtists } from "./history";
 import { combine, tasteWeights } from "./tasteEngine/score";
 
-// ── rule 1: the feed's language set (STRICT) ─────────────────────────────────
+// ── rule 1: the feed's language set (STRICT) ─────────────────────────────
 
 /**
  * The languages the feed may serve — SELECTED languages only. Profile picks in
@@ -81,7 +81,7 @@ export function tasteLangWeights(historyWeights?: Map<string, number>): Map<stri
   return out;
 }
 
-// ── rule 2: the strict language lock ─────────────────────────────────────────
+// ── rule 2: the strict language lock ─────────────────────────────────────
 
 /**
  * Drop every song outside `langs` — hard. Detection runs the full strict ladder
@@ -117,7 +117,7 @@ export function inTaste(
   return langs.includes(l);
 }
 
-// ── rule 3: taste order for shelves ─────────────────────────────────────────
+// ── rule 3: taste order for shelves ─────────────────────────────────────
 
 /**
  * Stable taste sort: taste-language tracks first (earlier taste rank wins),
@@ -150,6 +150,33 @@ export function tasteOrder<T extends { title: string; album?: string; artist: st
   });
 }
 
+const EMPTY_FAMILIAR: Set<string> = new Set();
+
+// ── queue scope: vibe-only radios (the familiar-boost kill switch) ──────
+//
+// The QUEUE must follow the playing song's vibe, never the listening-history
+// top charts (the user's report: the same 1-2 heavy-rotation songs landed at
+// the top of EVERY queue). The player's familiarBoost() consults
+// familiarSet() while assembling a radio block — always in the same
+// synchronous frame as queueVariety.filterFresh(). While that frame is open
+// (queueScopeEnter → cleared on the next microtask), familiarSet() reads
+// EMPTY, so the familiar re-ordering becomes a no-op and every block stays
+// pure vibe: relateBlock + artist caps + balanced shuffle + freshness.
+// Outside the frame — feed shelves (tasteOrder/familiarWeave), search
+// re-ranking (api.ts tasteRank) — familiarSet behaves exactly as before and
+// taste still applies everywhere the user asked for it.
+let queueScope = false;
+
+/** Open a queue-assembly frame (called by queueVariety.filterFresh). The
+ *  scope closes on the next microtask — after the caller's synchronous
+ *  familiarBoost(filterFresh(...)) expression has fully run. */
+export function queueScopeEnter(): void {
+  queueScope = true;
+  Promise.resolve().then(() => {
+    queueScope = false;
+  });
+}
+
 /**
  * Familiar artists — the set every "do I know this artist?" check consults
  * (tasteOrder lanes, familiarBoost, api.ts tasteRank). Three sources (Phase
@@ -161,8 +188,12 @@ export function tasteOrder<T extends { title: string; album?: string; artist: st
  *   3. the top of history.topArtists (taste-weighted, count-fallback).
  * Every name is registered BOTH plain-lowercased and diacritic-folded so all
  * matcher styles (plain toLowerCase keys, NFD-folded keys) hit consistently.
+ *
+ * While a radio block is being assembled (queue scope — see above) this reads
+ * EMPTY: queues are vibe-only, familiar-artist front-loading is retired.
  */
 export function familiarSet(): Set<string> {
+  if (queueScope) return EMPTY_FAMILIAR; // vibe-only radio blocks — no history seeding
   const s = new Set<string>();
   const push = (a: string) => {
     const n = (a || "").trim();
@@ -193,7 +224,7 @@ export function familiarSet(): Set<string> {
   return s;
 }
 
-// ── rule 4: the personal feed — "Made for you" from the picked artists ──────
+// ── rule 4: the personal feed — "Made for you" from the picked artists ──
 
 /**
  * Round-robin interleave across artist groups: one song from group 0, one from

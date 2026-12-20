@@ -22,6 +22,7 @@
  */
 
 import type { Track } from "./types";
+import { queueScopeEnter } from "./taste";
 
 const LS_KEY = "wave.heard.v1";
 const CAP = 500; // remember ~500 songs — a heavy day is 60-80 plays
@@ -132,6 +133,13 @@ export function heardKind(id: string): HeardKind | null {
  * — the queue must never run dry over variety.
  */
 export function filterFresh(tracks: Track[], minKeep = 6): Track[] {
+  // Every radio block is assembled inside this frame — open the queue-scope
+  // window so taste.familiarSet() reads EMPTY and the player's familiarBoost()
+  // stays a no-op (VIBE-ONLY queues; the user's heavy-rotation report). The
+  // window closes on the next microtask, after the caller's synchronous
+  // familiarBoost(filterFresh(...)) expression has run — shelves and search
+  // (outside this frame) keep their taste ranking untouched.
+  queueScopeEnter();
   hydrate();
   const now = Date.now();
   const fresh = tracks.filter((t) => {
@@ -149,7 +157,7 @@ export function isStaleSession(savedAt: unknown): boolean {
   return typeof savedAt === "number" && Date.now() - savedAt > QUEUE_STALE_MS;
 }
 
-// ── the 12-hour bucket rotation ──────────────────────────────────────────────
+// ── the 12-hour bucket rotation ──────────────────────────────────────
 //
 // filterFresh solved "yesterday's queue must not return tomorrow" for songs the
 // listener actually HEARD — but YouTube's mix list is FIXED per seed: a pool
