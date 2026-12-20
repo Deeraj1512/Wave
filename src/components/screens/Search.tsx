@@ -583,7 +583,7 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
                     {a.thumb || a.cover ? (
                       <img src={(a.thumb ?? a.cover)!} alt="" className="h-full w-full object-cover transition-transform group-hover:scale-[1.03]" />
                     ) : (
-                      <Cover from={a.colors![0]} to={a.colors![1]} seed={a.seed!} className="h-full w-full" />
+                      <Cover from={a.colors?.[0] ?? "#2A2A3A"} to={a.colors?.[1] ?? "#1A1A26"} seed={a.seed ?? a.key} className="h-full w-full" />
                     )}
                     <span className="absolute inset-0 flex items-end justify-start bg-gradient-to-t from-black/60 via-transparent to-transparent opacity-0 transition group-hover:opacity-100">
                       <span className="flex h-10 w-10 m-3 items-center justify-center rounded-full bg-[var(--accent)] shadow-xl">
@@ -753,7 +753,7 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
   );
 }
 
-// ── Top result card (YTM page model, batch18) ────────────────────────────────
+// ── Top result card (YTM page model, batch18) ────────────────────
 // The one entity YouTube Music pins above every result list. Taps route by
 // kind: album → the existing album page (one browse roundtrip), artist → the
 // existing artist page, song/video → straight into playback (seed track + its
