@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
-import { refreshFeed, subscribeFeed } from "@/lib/feedStore";
+import { refreshFeed, getFeedVersion, subscribeFeed } from "@/lib/feedStore";
+import { toast } from "@/hooks/use-toast";
 
 /**
  * Chrome-style pull-to-refresh, built for Wave's WebView shell (works in the
@@ -12,11 +13,16 @@ import { refreshFeed, subscribeFeed } from "@/lib/feedStore";
  *    its top, dragged DOWN (not sideways), becomes a pull;
  *  • a rubber-banded arc indicator slides in from under the status bar — past
  *    the threshold it locks (Wave accent + a haptic tick) and releasing
- *    refreshes the feed;
- *  • the refresh REBUILDS THE FEED IN PLACE (batch: refreshFeed() from the
- *    feed store) — the old behavior reloaded the whole WebView, which tore
- *    playback down and gapped the music mid-song. No reload now: the snapshot
- *    swaps under the playing audio and the song keeps flowing.
+ *    refreshes THE FEED, not the app;
+ *  • INSTANT feedback (the user's "feels like it does nothing" fix): the
+ *    spinner starts the moment the finger lifts and refreshFeed() fires at
+ *    once — the old build waited 220 ms before even calling it, and hid the
+ *    spinner on a fixed 1.5 s timer that often expired BEFORE the new feed
+ *    landed, so the pull looked like a no-op. Now the arc keeps spinning
+ *    until the rebuilt feed version actually lands (4 s failsafe), a "Feed
+ *    refreshed" toast confirms it, and Explore re-runs its own load too.
+ *  • music is never interrupted: nothing reloads, the snapshot swaps under
+ *    the playing audio and the song keeps flowing.
  *
  * Overlays (full player, ⋮ menus, mini bar) are marked `data-wave-ptr-ignore`
  * and never trigger a refresh. Native overscroll stretch/glow is disabled in
@@ -26,9 +32,10 @@ import { refreshFeed, subscribeFeed } from "@/lib/feedStore";
 
 const PULL_RESISTANCE = 0.42; // finger px → indicator px
 const INDICATOR_TRAVEL = 64; // max indicator drop (px)
-const ARM_OFFSET = 54; // indicator px that arms the refresh
+const ARM_OFFSET = 44; // indicator px that arms the refresh (~105px of finger travel — an easy, obvious pull)
 const IDLE_STROKE = "rgba(255,255,255,.92)";
 const ARMED_STROKE = "#ff0000";
+const SPIN_FAILSAFE_MS = 4000; // never spin longer than this, whatever happens
 
 export function PullToRefresh() {
   useEffect(() => {
@@ -54,8 +61,10 @@ export function PullToRefresh() {
     let active = false; // locked-in vertical pull
     let cancelled = false; // a horizontal scroll won the gesture
     let armed = false; // past the refresh threshold
-    let reloading = false;
+    let reloading = false; // a feed refresh is running (spinner phase)
     let lastOffset = 0;
+    let unsubFeed: (() => void) | null = null;
+    let failsafe: number | null = null;
 
     const setStroke = (color: string) => {
       arc.setAttribute("stroke", color);
@@ -76,6 +85,27 @@ export function PullToRefresh() {
       window.setTimeout(() => {
         host.style.transition = "";
       }, 300);
+    };
+
+    const stopSpin = (confirmed: boolean) => {
+      if (unsubFeed) {
+        unsubFeed();
+        unsubFeed = null;
+      }
+      if (failsafe !== null) {
+        window.clearTimeout(failsafe);
+        failsafe = null;
+      }
+      svg.classList.remove("wave-ptr-spin");
+      hide();
+      reloading = false;
+      if (confirmed) {
+        try {
+          toast({ title: "Feed refreshed", duration: 2000 });
+        } catch {
+          /* toast store unavailable — the visual cycle already completed */
+        }
+      }
     };
 
     const reset = () => {
@@ -163,35 +193,22 @@ export function PullToRefresh() {
         host.style.opacity = "1";
         host.style.transform = `translateY(${(lastOffset - 34).toFixed(1)}px)`;
         svg.classList.add("wave-ptr-spin");
-        // a beat so the spinning state is visible, then rebuild the feed IN
-        // PLACE — no full-page reload: the snapshot swaps under the playing
-        // audio and playback never gaps (batch). The spinner hides the moment
-        // the rebuilt feed lands (one subscription tick), capped at 1.5 s so
-        // a slow build can never leave the arc hanging on screen.
-        window.setTimeout(() => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            try {
-              off();
-            } catch {
-              /* already torn down */
-            }
-            svg.classList.remove("wave-ptr-spin");
-            hide();
-            reset();
-            reloading = false;
-          };
-          const off = subscribeFeed(finish);
-          try {
-            refreshFeed(); // never fired by playback — the store collapses overlaps
-          } catch {
-            finish();
-            return;
-          }
-          window.setTimeout(finish, 1500);
-        }, 220);
+        // NO pre-delay: spin NOW, refresh NOW. The arc stops the moment the
+        // rebuilt feed version lands (a short grace tick lets Home paint the
+        // new snapshot first), with a 4 s failsafe so it can never hang.
+        const startV = getFeedVersion();
+        unsubFeed = subscribeFeed(() => {
+          if (getFeedVersion() !== startV) window.setTimeout(() => stopSpin(true), 250);
+        });
+        failsafe = window.setTimeout(() => stopSpin(false), SPIN_FAILSAFE_MS);
+        try {
+          refreshFeed(); // home feed rebuild (collapses overlaps inside feedStore)
+        } catch {
+          stopSpin(false);
+          return;
+        }
+        // Explore (and any future listener) refreshes its own data too
+        window.dispatchEvent(new CustomEvent("wave:ptr-refresh"));
       } else if (wasPull) {
         hide();
       }
@@ -211,6 +228,8 @@ export function PullToRefresh() {
       window.removeEventListener("touchmove", onMove);
       window.removeEventListener("touchend", onEnd);
       window.removeEventListener("touchcancel", onCancel);
+      if (unsubFeed) unsubFeed();
+      if (failsafe !== null) window.clearTimeout(failsafe);
       host.remove();
     };
   }, []);

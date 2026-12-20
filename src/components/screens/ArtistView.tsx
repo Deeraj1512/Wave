@@ -4,7 +4,12 @@
  * Artist page (YTM-style) — opened from the Library's Artists tab.
  * The song list is the artist's tracks from the live catalog merged with a
  * fresh search for their name, so the page grows beyond what the session
- * catalog happens to carry. Rows play within the artist queue.
+ * catalog happens to carry.
+ *
+ * Play modes (the user's two options):
+ *   List — rows play inside the artist's own song list (most-played first).
+ *   Mix  (default) — tapping a song plays it NOW and the queue continues with
+ *   vibe-matched songs (its radio), NOT the rest of the artist's list.
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -26,7 +31,8 @@ const fold = (s: string) =>
     .trim();
 
 export function ArtistView({ name, onBack }: { name: string; onBack: () => void }) {
-  const { playTrack, toggleShuffle, shuffle } = usePlayer();
+  const { playTrack, playRadio, toggleShuffle, shuffle } = usePlayer();
+  const [mode, setMode] = useState<"list" | "mix">("mix");
 
   // The artist's real FACE (batch 2 photo fix) — falls back to the gradient
   // disc while resolving / when no photo exists.
@@ -104,24 +110,56 @@ export function ArtistView({ name, onBack }: { name: string; onBack: () => void 
               {sorted.length} song{sorted.length === 1 ? "" : "s"}
             </p>
             {sorted.length > 0 && (
-              <div className="mt-5 flex items-center justify-center gap-3 sm:justify-start">
-                <button
-                  onClick={() => playTrack(sorted[0], sorted, name)}
-                  className="flex items-center gap-2 rounded-full bg-[var(--accent)] px-6 py-3 text-sm font-medium text-black shadow-lg shadow-black/40 transition hover:bg-white"
-                  aria-label={`Play ${name}`}
-                >
-                  <Play className="h-4 w-4 fill-black" /> Play
-                </button>
-                <button
-                  onClick={() => {
-                    if (!shuffle) toggleShuffle();
-                    playTrack(sorted[Math.floor(Math.random() * sorted.length)], sorted, name);
-                  }}
-                  className="flex items-center gap-2 rounded-full border border-border bg-surface-2 px-5 py-3 text-sm font-medium transition hover:bg-surface-3"
-                  aria-label={`Shuffle ${name}`}
-                >
-                  <Shuffle className="h-4 w-4" /> Shuffle
-                </button>
+              <div className="mt-5 flex flex-col items-center gap-3 sm:items-start">
+                <div className="flex items-center justify-center gap-3 sm:justify-start">
+                  {mode === "list" ? (
+                    <button
+                      onClick={() => playTrack(sorted[0], sorted, name)}
+                      className="flex items-center gap-2 rounded-full bg-[var(--accent)] px-6 py-3 text-sm font-medium text-black shadow-lg shadow-black/40 transition hover:bg-white"
+                      aria-label={`Play ${name} songs in order`}
+                    >
+                      <Play className="h-4 w-4 fill-black" /> Play
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => playRadio(sorted[Math.floor(Math.random() * sorted.length)], `${name} mix`)}
+                      className="flex items-center gap-2 rounded-full bg-[var(--accent)] px-6 py-3 text-sm font-medium text-black shadow-lg shadow-black/40 transition hover:bg-white"
+                      aria-label={`Play a mix around ${name}`}
+                    >
+                      <Shuffle className="h-4 w-4" /> Play mix
+                    </button>
+                  )}
+                  {mode === "list" && (
+                    <button
+                      onClick={() => {
+                        if (!shuffle) toggleShuffle();
+                        playTrack(sorted[Math.floor(Math.random() * sorted.length)], sorted, name);
+                      }}
+                      className="flex items-center gap-2 rounded-full border border-border bg-surface-2 px-5 py-3 text-sm font-medium transition hover:bg-surface-3"
+                      aria-label={`Shuffle ${name}`}
+                    >
+                      <Shuffle className="h-4 w-4" /> Shuffle
+                    </button>
+                  )}
+                </div>
+                {/* the two play modes the user asked for — List (their songs, in order) vs Mix (vibe radio) */}
+                <div className="flex rounded-full border border-border p-0.5" role="group" aria-label="Play mode">
+                  {(["list", "mix"] as const).map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => setMode(m)}
+                      aria-pressed={mode === m}
+                      className={`rounded-full px-4 py-1.5 text-[13px] font-semibold transition ${
+                        mode === m ? "bg-[var(--accent)] text-black" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {m === "list" ? "List" : "Mix"}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {mode === "list" ? "Songs play in order, most-played first." : "Every song flows into a mix of similar songs."}
+                </p>
               </div>
             )}
           </div>
@@ -138,7 +176,15 @@ export function ArtistView({ name, onBack }: { name: string; onBack: () => void 
       ) : (
         <div className="space-y-0.5">
           {sorted.map((t, i) => (
-            <TrackRow key={t.id} track={t} index={i + 1} context={sorted} label={name} showAlbum />
+            <TrackRow
+              key={t.id}
+              track={t}
+              index={i + 1}
+              context={mode === "list" ? sorted : undefined}
+              radio={mode === "mix"}
+              label={mode === "list" ? name : `${name} mix`}
+              showAlbum
+            />
           ))}
         </div>
       )}
