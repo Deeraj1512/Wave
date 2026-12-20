@@ -32,7 +32,7 @@ import { getProfile, profileArtists } from "./profile";
 import { recentPlays, topArtists } from "./history";
 import { combine, tasteWeights } from "./tasteEngine/score";
 
-// ── rule 1: the feed's language set (STRICT) ─────────────────────────────
+// ── rule 1: the feed's language set (STRICT) ─────────────────────────────────
 
 /**
  * The languages the feed may serve — SELECTED languages only. Profile picks in
@@ -81,7 +81,7 @@ export function tasteLangWeights(historyWeights?: Map<string, number>): Map<stri
   return out;
 }
 
-// ── rule 2: the strict language lock ─────────────────────────────────────
+// ── rule 2: the strict language lock ─────────────────────────────────────────
 
 /**
  * Drop every song outside `langs` — hard. Detection runs the full strict ladder
@@ -117,7 +117,7 @@ export function inTaste(
   return langs.includes(l);
 }
 
-// ── rule 3: taste order for shelves ─────────────────────────────────────
+// ── rule 3: taste order for shelves ─────────────────────────────────────────
 
 /**
  * Stable taste sort: taste-language tracks first (earlier taste rank wins),
@@ -152,7 +152,7 @@ export function tasteOrder<T extends { title: string; album?: string; artist: st
 
 const EMPTY_FAMILIAR: Set<string> = new Set();
 
-// ── queue scope: vibe-only radios (the familiar-boost kill switch) ──────
+// ── queue scope: vibe-only radios (the familiar-boost kill switch) ──────────
 //
 // The QUEUE must follow the playing song's vibe, never the listening-history
 // top charts (the user's report: the same 1-2 heavy-rotation songs landed at
@@ -224,7 +224,7 @@ export function familiarSet(): Set<string> {
   return s;
 }
 
-// ── rule 4: the personal feed — "Made for you" from the picked artists ──
+// ── rule 4: the personal feed — "Made for you" from the picked artists ──────
 
 /**
  * Round-robin interleave across artist groups: one song from group 0, one from

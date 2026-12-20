@@ -157,7 +157,7 @@ export function isStaleSession(savedAt: unknown): boolean {
   return typeof savedAt === "number" && Date.now() - savedAt > QUEUE_STALE_MS;
 }
 
-// ── the 12-hour bucket rotation ──────────────────────────────────────
+// ── the 12-hour bucket rotation ──────────────────────────────────────────────
 //
 // filterFresh solved "yesterday's queue must not return tomorrow" for songs the
 // listener actually HEARD — but YouTube's mix list is FIXED per seed: a pool
