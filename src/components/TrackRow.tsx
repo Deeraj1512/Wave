@@ -80,7 +80,7 @@ export function TrackRow({ track, index, context, showAlbum = true, label, radio
           </>
         ) : (
           <>
-            <Cover from={track.colors[0]} to={track.colors[1]} seed={track.id} cover={cover} glyphSize="text-lg" rounded="rounded-lg" className="h-full w-full" />
+            <Cover from={track.colors?.[0] ?? "#2A2A3A"} to={track.colors?.[1] ?? "#1A1A26"} seed={track.id} cover={cover} glyphSize="text-lg" rounded="rounded-lg" className="h-full w-full" />
             <span
               className={cn(
                 "absolute inset-0 flex items-center justify-center rounded-lg bg-black/55 opacity-0 transition group-hover:opacity-100",

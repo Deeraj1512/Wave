@@ -52,7 +52,7 @@ function AppShell() {
   const [artistOverPlayer, setArtistOverPlayer] = useState<string | null>(null);
   const { current, expanded } = usePlayer();
 
-  // ── screen history ────────────────────────────────────────────────────
+  // ── screen history ──────────────────────────────────────────────
   // navigate() pushes the page you leave onto the stack; goBack() pops it.
   // This is what makes Back REAL everywhere: the album page's arrow, the
   // playlist arrows, AND the Android hardware back button all walk the same
@@ -172,10 +172,8 @@ function AppShell() {
     return () => unregisterBackHandler("artist-overlay");
   }, [artistOverPlayer]);
 
-  const searchFor = (q: string) => {
-    setSearchSeed({ q, n: Date.now() });
-    navigate({ name: "search" });
-  };
+  // "Explore tiles / moods" used to deep-link searches from Explore; Explore is
+  // now sections-only (no tiles), so no search deep-link is needed here.
 
   // ── onboarding (batch 2): first run → the taste flow; Library → "Your taste"
   //    re-opens it prefilled via the wave:open-profile event ──
@@ -193,7 +191,7 @@ function AppShell() {
           <div id="main-scroll" className="h-full overflow-y-auto px-4 pt-5 sm:px-6">
             <div className="mx-auto max-w-6xl pb-[calc(env(safe-area-inset-bottom)+175px)] md:pb-32">
               {screen.name === "home" && <HomeScreen />}
-              {screen.name === "explore" && <ExploreScreen onSearch={searchFor} />}
+              {screen.name === "explore" && <ExploreScreen />}
               {screen.name === "search" && <SearchScreen initialQuery={searchSeed?.q} seedKey={searchSeed?.n} />}
               {screen.name === "library" && (
                 <LibraryScreen
