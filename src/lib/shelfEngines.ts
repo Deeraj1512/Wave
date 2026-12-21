@@ -31,6 +31,7 @@ import { profileArtists } from "./profile";
 import { roundRobin, strictLangFilter, tasteOrder } from "./taste";
 import { searchApi } from "./api";
 import { isArtistTrack } from "./artistCatalog";
+import { isFeedSafe } from "./feedGuard";
 
 // ── shared adapters (moved from feedStore — public API preserved there) ──────
 
@@ -84,7 +85,7 @@ function blendedTrackWeight(weights: TasteWeights | null, id: string): number {
   return row ? combine(row, "blended") : 0;
 }
 
-// ── engine 1: Jump back in ───────────────────────────────────────────────────
+// ── engine 1: Jump back in ───────────────────────────────────────────────
 
 /**
  * Local hour → part-of-day bucket: morning 5-11, afternoon 12-17, evening
@@ -128,6 +129,7 @@ export function jumpBackIn(limit = 8, used?: Set<string>): Track[] {
   for (const { p } of scored) {
     if (out.length >= limit) break;
     if (used?.has(p.id)) continue;
+    if (!isFeedSafe(p)) continue; // a compilation the listener once opened stays off Home
     out.push(histToTrack(p));
     if (used) used.add(p.id);
   }
@@ -206,6 +208,7 @@ export function heavyRotation(limit = 12, used?: Set<string>, catalogById?: Map<
       if (used?.has(row.key)) continue;
       const t = resolve(row);
       if (!t || !t.title) continue;
+      if (!isFeedSafe(t)) continue; // feed contract: originals only, even from history
       const k = keyOf(t);
       if (seen.has(k)) continue;
       seen.add(k);
@@ -254,7 +257,7 @@ export async function moreLike(limit = 12, used?: Set<string>, feedL?: Lang[]): 
   const artist = top.name;
   const res = await searchApi(`${artist} songs`).catch(() => [] as Track[]);
   const theirs = strictLangFilter(
-    res.filter((t) => t.duration >= 45 && isArtistTrack(t, artist)),
+    res.filter((t) => t.duration >= 45 && isArtistTrack(t, artist) && isFeedSafe(t)),
     feedL ?? []
   );
   const picks: Track[] = [];
