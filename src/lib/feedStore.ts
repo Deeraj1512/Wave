@@ -33,6 +33,22 @@
  * now re-rolls when listening actually changes — H4), alternates the mood-mix
  * lead language daily between the top TWO taste languages (H5) and scales the
  * familiar-weave ratio to the listener's familiarity (H8).
+ *
+ * LISTENING-FIRST FEED (the Home-feed fix batch): every shelf is built from
+ * what the listener actually plays, repeats and likes — multi-seed personal
+ * radios (top recent plays, one per artist) and the real catalogs of their
+ * top-weighted artists are the supply, while the generic catalog searches are
+ * demoted to a SMALL, listening-share-weighted discovery slice. Language
+ * allocation follows the taste engine's momentum shares (langShares/shareDraw):
+ * a listener whose last weeks are 90-100% Telugu gets an overwhelmingly
+ * Telugu feed — the lead language, every shelf's slice, and Made-for-you's
+ * artist interleave all proportion to real listening, and the old daily lead
+ * alternation now only fires in a close race (top share < 65%). The snapshot
+ * persists the quantized share signature (langSig): an open whose listening
+ * has SHIFTED languages discards the cached feed instead of greeting the user
+ * with the old mix. Every supply passes feedGuard before a shelf can draw
+ * from it — compilations, top-N lists, jukeboxes, lofi/mashup edits and
+ * spoken Shorts never reach Home (feedGuard.ts).
  */
 
 import {
@@ -52,10 +68,13 @@ import {
   familiarWeave,
   familiarSet,
   rotateBy,
+  langShares,
+  shareDraw,
 } from "./taste";
 import { catalogTracks } from "./catalog";
 import { getProfile, profileVersion, rankedTasteLangs, subscribeProfile } from "./profile";
 import { isArtistTrack } from "./artistCatalog";
+import { guardFeedTracks } from "./feedGuard";
 import {
   discoveryBlend,
   heavyRotation,
@@ -184,6 +203,105 @@ function historyLangWeights(plays: RecentPlay[], catalog: Track[]): Map<string, 
   return score;
 }
 
+// ── personal supply (the feed follows what I play, repeat and like) ──────────
+
+/** Real YouTube videoId — mock seed ids can't drive a radio or an artist pool. */
+const VIDEO_ID_RE = /^[\w-]{11}$/;
+
+/**
+ * Quantized listening-language-share signature (5% buckets, dominant first).
+ * Two builds whose listeners "listen the same" quantize equal; any real
+ * language shift (dominant change or a ≥5pt share move) flips the string —
+ * which is exactly the cache-invalidation trigger the hydration block reads.
+ */
+function listeningLangSig(shares: Array<{ lang: Lang; share: number }>): string {
+  if (shares.length === 0) return "";
+  return shares
+    .slice(0, 3)
+    .map((s) => `${s.lang}:${Math.round(s.share * 20)}`)
+    .join("|");
+}
+
+/**
+ * Personal radio seeds: the taste engine's top pick first (the Quick-picks
+ * anchor), then up to two more RECENT plays from DIFFERENT artists — so the
+ * feed's mixes span the listener's week instead of echoing one song. Real
+ * videoIds only; one seed per artist keeps the pools artist-broad.
+ */
+function pickRadioSeeds(seedInfo: RecentPlay | null): RecentPlay[] {
+  const out: RecentPlay[] = [];
+  const artists = new Set<string>();
+  const ids = new Set<string>();
+  const push = (p: RecentPlay) => {
+    if (!p || !VIDEO_ID_RE.test(p.id) || ids.has(p.id)) return;
+    const a = p.artist.split(",")[0].trim().toLowerCase();
+    if (!a || artists.has(a)) return;
+    artists.add(a);
+    ids.add(p.id);
+    out.push(p);
+  };
+  if (seedInfo) push(seedInfo);
+  for (const p of recentPlays(40)) {
+    if (out.length >= 3) break;
+    push(p);
+  }
+  return out;
+}
+
+/**
+ * Merge the personal radios of several seeds into one deduped pool (the seed
+ * rows themselves excluded — they are already in the listener's history).
+ */
+async function buildRadioPool(seeds: RecentPlay[]): Promise<Track[]> {
+  const settled = await Promise.allSettled(
+    seeds.map((s) => radioApi(s.id, { title: s.title, artist: s.artist }))
+  );
+  const seedIds = new Set(seeds.map((s) => s.id));
+  const out: Track[] = [];
+  const seen = new Set<string>();
+  for (const r of settled) {
+    if (r.status !== "fulfilled") continue;
+    for (const t of r.value) {
+      if (!t?.id || seedIds.has(t.id) || seen.has(t.id)) continue;
+      seen.add(t.id);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+/**
+ * The listener's top artists' REAL catalogs — exact artist searches under the
+ * same gate the "More like" lane uses, strict language lock, best-played rows
+ * per artist. This is the supply that makes every shelf feel like the user's
+ * own taste rather than a generic catalog search.
+ */
+async function buildArtistPool(names: string[], feedL: Lang[]): Promise<Track[]> {
+  if (names.length === 0) return [];
+  const settled = await Promise.allSettled(
+    names.map(async (name) => {
+      const res = await searchApi(`${name} songs`);
+      const theirs = strictLangFilter(
+        guardFeedTracks(res.filter((t) => t.duration >= 45 && isArtistTrack(t, name))),
+        feedL
+      );
+      return theirs.sort((a, b) => playsToNum(b.plays) - playsToNum(a.plays)).slice(0, 8);
+    })
+  );
+  const out: Track[] = [];
+  const seen = new Set<string>();
+  for (const r of settled) {
+    if (r.status !== "fulfilled") continue;
+    for (const t of r.value) {
+      const k = keyOf(t);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
 // ── the snapshot ─────────────────────────────────────────────────────────────
 
 export interface FeedData {
@@ -205,9 +323,11 @@ export interface FeedData {
   leftOff: Track[];
   /** personal-radio seed song (Quick picks' anchor) */
   seedInfo: RecentPlay | null;
-  /** taste-language ranking. The top TWO entries alternate daily as the
-   *  mood-mix lead language (H5) — mood mixes prefix their queries with
-   *  tasteLangs[0], which this alternation rotates. */
+  /** taste-language ranking, LISTENING-SHARE led: the language the user
+   *  actually plays leads; profile pick order only orders the tail with no
+   *  listening yet. The top TWO still alternate daily as the mood-mix lead
+   *  language (H5) — but only in a close race (top share < 65%); a dominant
+   *  language leads every day. */
   tasteLangs: Lang[];
   /** the SELECTED-language catalog slice — mood mixes draw from here */
   discStrict: Track[];
@@ -216,6 +336,10 @@ export interface FeedData {
   /** the build's PRNG (seeded once per build) — mood mixes share it so they are
    *  stable within the session */
   rnd: () => number;
+  /** quantized listening-language-share signature this build was made under —
+   *  a later open whose listening has SHIFTED languages discards the cached
+   *  snapshot instead of greeting the user with the old mix */
+  langSig: string;
   builtAt: number;
 }
 
@@ -245,25 +369,39 @@ export function getFeed(): FeedData | null {
 
 // hydrate last session's sets instantly (client only; SSR sees null).
 // Hydration tolerates old snapshots: the Phase 3 shelf arrays default to [].
+// LANGUAGE-SHIFT INVALIDATION: the snapshot carries the quantized listening-
+// language signature it was built under. If THIS open's listening shares
+// quantize differently (the listener moved from Tamil to Telugu since the
+// feed was built), the cached page is dropped — Home shows skeletons for a
+// moment and the background build lands a feed that matches the CURRENT
+// ears, never the old mix. Snapshots from before this field existed are
+// tolerated (no signature = no verdict = keep, the rebuild refreshes it).
 if (typeof window !== "undefined") {
   try {
-    const raw = JSON.parse(localStorage.getItem(CACHE_KEY) ?? "null") as Partial<FeedData> | null;
+    const raw = JSON.parse(localStorage.getItem(CACHE_KEY) ?? "null") as (Partial<FeedData> & { langSig?: string }) | null;
     if (raw && Array.isArray(raw.qp) && Array.isArray(raw.fresh)) {
-      current = {
-        qp: raw.qp,
-        fresh: raw.fresh,
-        forYou: raw.forYou ?? null,
-        jumpBack: Array.isArray(raw.jumpBack) ? raw.jumpBack : [],
-        rotation: Array.isArray(raw.rotation) ? raw.rotation : [],
-        moreLike: Array.isArray(raw.moreLike) ? raw.moreLike : [],
-        leftOff: raw.leftOff ?? [],
-        seedInfo: raw.seedInfo ?? null,
-        tasteLangs: raw.tasteLangs ?? [],
-        discStrict: raw.discStrict ?? [],
-        feedL: raw.feedL ?? [],
-        rnd: Math.random, // PRNG can't persist — hydrate with a live one
-        builtAt: raw.builtAt ?? 0,
-      };
+      const freshSig = listeningLangSig(langShares(historyLangWeights(recentPlays(40), [])));
+      const stale = typeof raw.langSig === "string" && raw.langSig !== freshSig;
+      if (!stale) {
+        // guard the cached shelves too — a pre-guard build must not keep
+        // serving a compilation it once let through
+        current = {
+          qp: guardFeedTracks(raw.qp),
+          fresh: guardFeedTracks(raw.fresh),
+          forYou: raw.forYou ?? null,
+          jumpBack: Array.isArray(raw.jumpBack) ? guardFeedTracks(raw.jumpBack) : [],
+          rotation: Array.isArray(raw.rotation) ? guardFeedTracks(raw.rotation) : [],
+          moreLike: Array.isArray(raw.moreLike) ? guardFeedTracks(raw.moreLike) : [],
+          leftOff: guardFeedTracks(raw.leftOff ?? []),
+          seedInfo: raw.seedInfo ?? null,
+          tasteLangs: raw.tasteLangs ?? [],
+          discStrict: raw.discStrict ?? [],
+          feedL: raw.feedL ?? [],
+          rnd: Math.random, // PRNG can't persist — hydrate with a live one
+          langSig: raw.langSig ?? "",
+          builtAt: raw.builtAt ?? 0,
+        };
+      }
     }
   } catch {
     /* corrupt cache = first run */
@@ -286,6 +424,7 @@ function persist(d: FeedData) {
         tasteLangs: d.tasteLangs,
         discStrict: d.discStrict.slice(0, 240), // mood-mix pool — bounded, it's just seeds
         feedL: d.feedL,
+        langSig: d.langSig,
         builtAt: d.builtAt,
       })
     );
@@ -331,36 +470,58 @@ async function buildFeed(): Promise<void> {
     const p = getProfile();
     const feedL = feedLangs();
 
-    // ── pools (parallel: catalog + personal radio are independent) ──────────
+    // ── language truth FIRST (the feed checks actual listening before it
+    // builds). The taste engine's momentum map answers: a listener who has
+    // played only Telugu since the last build reads as Telugu here even
+    // though Tamil is still a SELECTED language. Shares drive (a) the lead
+    // language, (b) every shelf's language allocation, (c) the cache-invalid-
+    // ation signature persisted below.
+    const recent = recentPlays(40);
+    const shares = langShares(historyLangWeights(recent, []));
+    const langSig = listeningLangSig(shares);
+
+    // ── pools (parallel: catalog, personal radios and artist catalogs are
+    // independent). The generic catalog searches stay as the DISCOVERY slice
+    // and the language-detection knowledge base — the personal supplies below
+    // are what the shelves are actually built from.
     const seedInfo = personalRadioSeed();
-    const [discPool, radioPool] = await Promise.all([
+    const radioSeeds = pickRadioSeeds(seedInfo);
+    const artistNames = topArtists(8).filter(Boolean).slice(0, 4);
+    const [discPoolRaw, radioPoolRaw, artistPoolRaw] = await Promise.all([
       catalogTracks().catch(() => [] as Track[]),
-      seedInfo
-        ? radioApi(seedInfo.id, { title: seedInfo.title, artist: seedInfo.artist })
-            .then((ts) => uniq(ts.filter((t) => t.id !== seedInfo.id)))
-            .catch(() => [] as Track[])
-        : Promise.resolve([] as Track[]),
+      radioSeeds.length > 0 ? buildRadioPool(radioSeeds) : Promise.resolve([] as Track[]),
+      artistNames.length > 0 ? buildArtistPool(artistNames, feedL) : Promise.resolve([] as Track[]),
     ]);
+    // FEED GUARD — every supply passes the originals-only contract once:
+    // compilations, jukeboxes, top-N lists, lofi/mashup edits and spoken
+    // Shorts (sub-60s rows) never reach a shelf.
+    const discPool = guardFeedTracks(discPoolRaw);
+    const radioPool = guardFeedTracks(radioPoolRaw);
+    const artistPool = guardFeedTracks(artistPoolRaw);
     const discStrict = strictLangFilter(discPool, feedL);
     // videoId → catalog row — heavy rotation borrows real covers/langs from it
     const catalogById = new Map(discPool.map((t) => [t.id, t] as const));
 
-    // ── taste languages. H5 (Phase 3): the engine's langWeights already rank
-    // them (historyLangWeights prefers the engine map); the top TWO now
-    // alternate DAILY as the mood-mix lead language, so mixes ride Telugu one
-    // day and Tamil the next instead of always the #1 language. Applied to the
-    // snapshot's ordering — mood mixes keep reading tasteLangs[0].
-    const tasteLangs = rankedTasteLangs(historyLangWeights(recentPlays(40), discPool));
+    // ── taste languages, ranked by ACTUAL listening share first (profile pick
+    // order only orders the tail nobody has listened to yet). H5's daily
+    // alternation now fires ONLY in a close race: when the top language
+    // genuinely dominates (≥65% of listening) it leads EVERY day — a 90-100%
+    // Telugu listener never wakes up to a Tamil-led feed again.
+    const tasteLangs = rankedTasteLangs(historyLangWeights(recent, discPool));
+    const shareRank = new Map(shares.map((s, i) => [s.lang, i]));
+    tasteLangs.sort((a, b) => (shareRank.get(a) ?? 99) - (shareRank.get(b) ?? 99));
+    const closeRace = shares.length < 2 || shares[0].share < 0.65;
     const daySeed = Math.floor(Date.now() / 864e5);
-    if (tasteLangs.length >= 2 && daySeed % 2 === 1) {
+    if (tasteLangs.length >= 2 && closeRace && daySeed % 2 === 1) {
       const first = tasteLangs[0];
       tasteLangs[0] = tasteLangs[1];
       tasteLangs[1] = first;
     }
 
     // ── Listen again — frozen at build time. EXEMPT from the ledger: it is a
-    // recency mirror by definition (Phase 3, spec 3.3).
-    const leftOff = recentPlays(10).map(histToTrack);
+    // recency mirror by definition (Phase 3, spec 3.3). History rows are the
+    // listener's own plays, but the feed contract still applies to titles.
+    const leftOff = guardFeedTracks(recentPlays(10).map(histToTrack));
 
     // ── the ONE cross-shelf exclusion ledger (Phase 3, spec 3.3). Allocation
     // order: jumpBackIn → quick picks → heavyRotation → moreLike →
@@ -371,24 +532,53 @@ async function buildFeed(): Promise<void> {
     // 1) Jump back in — recency×taste ranked, time-of-day boosted, frozen here
     const jumpBack = jumpBackIn(8, usedIds);
 
-    // 2) Quick picks: replays (MINUS the ids jump back in took — the replay
-    //    leg must not double-serve them) + personal radio + a few discoveries
+    // 2) Quick picks — PERSONAL first: replays (MINUS the ids jump back in
+    //    took — the replay leg must not double-serve them) + the multi-seed
+    //    personal radio pool + the listener's top artists' real catalogs +
+    //    a SMALL share-weighted catalog slice (fresh discovery in the same
+    //    language mix). The generic catalog pool can no longer flood the shelf:
+    //    the old `< 63 → refill from extraPool` rule drowned the personal half
+    //    in "… hit songs" search results, which is exactly the "random search
+    //    results" feed the user called out.
     const jumpBackIds = new Set(jumpBack.map((t) => t.id));
     const replays = strictLangFilter(
-      uniq(recentPlays(24).filter((r) => !jumpBackIds.has(r.id)).map(histToTrack)),
+      guardFeedTracks(uniq(recentPlays(24).filter((r) => !jumpBackIds.has(r.id)).map(histToTrack))),
       feedL
     ).slice(0, 12);
     const takenIds = new Set<string>([...usedIds, ...replays.map((t) => t.id)]);
     const radioTracks = strictLangFilter(uniq(radioPool.filter((t) => !takenIds.has(t.id))), feedL).slice(0, 24);
     for (const t of radioTracks) takenIds.add(t.id);
+    const artistPicks = seededShuffle(
+      uniq(artistPool.filter((t) => !takenIds.has(t.id))),
+      rnd
+    ).slice(0, 12);
+    for (const t of artistPicks) takenIds.add(t.id);
     const extraPool = discStrict.filter((t) => !takenIds.has(t.id));
+    // the discovery slice is drawn by LISTENING SHARE (shareDraw) — a 90%
+    // Telugu listener's fresh discoveries arrive ~90% Telugu
+    const catalogSlice = shareDraw(extraPool, shares, 16, rnd);
     const source =
-      replays.length > 0 || radioTracks.length > 0
-        ? [...replays, ...radioTracks, ...seededShuffle(extraPool, rnd).slice(0, 10)]
-        : extraPool;
+      replays.length > 0 || radioTracks.length > 0 || artistPicks.length > 0
+        ? [...replays, ...radioTracks, ...artistPicks, ...seededShuffle(catalogSlice, rnd)]
+        : extraPool; // cold start: the catalog carries the feed (unchanged behavior)
     const last = lastIds(QP_LAST);
     let mix = seededShuffle(uniq(source), rnd).filter((t) => !last.has(t.id));
-    if (mix.length < 63) mix = seededShuffle(uniq([...mix, ...extraPool]), rnd).slice(0, 63);
+    if (mix.length < 63) {
+      // TOP-UP — personal leftovers first (unused radio + artist tracks), then
+      // a share-weighted catalog draw. Never the old full-catalog flood.
+      const have = new Set(mix.map((t) => t.id));
+      const personalLeft = seededShuffle(
+        uniq([...radioPool, ...artistPool]).filter((t) => !have.has(t.id) && !takenIds.has(t.id)),
+        rnd
+      );
+      const catalogLeft = shareDraw(
+        extraPool.filter((t) => !have.has(t.id)),
+        shares,
+        63 - mix.length,
+        rnd
+      );
+      mix = seededShuffle(uniq([...mix, ...personalLeft, ...catalogLeft]), rnd).slice(0, 63);
+    }
     const fam = familiarSet();
     const isFam = (t: Track) => fam.has(t.artist.split(",")[0].trim().toLowerCase());
     // H8 (Phase 3): the weave ratio follows the listener's familiarity — a
@@ -419,21 +609,33 @@ async function buildFeed(): Promise<void> {
       discStrict,
       feedL,
       rnd,
+      langSig,
       builtAt: Date.now(),
     };
 
     // 5) Made for you (async — the shelves swap ONCE with everything; the
     //    cache-hydrated For-you stays visible meanwhile). Also ledgered.
     if (d.forYou === undefined) {
-      const built = await buildForYou(p!, rnd, usedIds);
+      const built = await buildForYou(p!, rnd, usedIds, shares);
       d.forYou = built;
     }
 
-    // 6) More to explore — discoveryBlend: the re-sourced pool + fresh radio,
-    //    taste-ranked, artist-diverse, disjoint from every shelf above; the
-    //    moreLike picks weave through it (no separate section).
+    // 6) More to explore — discoveryBlend over the PERSONAL pools first (the
+    //    unused radio + artist tracks), topped with a share-weighted catalog
+    //    slice; taste ranking (now share-led), the ledger and the diversity
+    //    cap stay as they were. The moreLike picks weave through it (no
+    //    separate section).
+    const explorePersonal = uniq([...radioPool, ...artistPool]).filter(
+      (t) => !usedIds.has(t.id) && !takenIds.has(t.id)
+    );
+    const exploreCatalog = shareDraw(
+      discStrict.filter((t) => !usedIds.has(t.id) && !takenIds.has(t.id)),
+      shares,
+      36,
+      rnd
+    );
     d.fresh = discoveryBlend(28, {
-      pool: discStrict,
+      pool: [...explorePersonal, ...exploreCatalog],
       radio: radioPool,
       feedL,
       taste: tasteLangs,
@@ -451,15 +653,24 @@ async function buildFeed(): Promise<void> {
   }
 }
 
-/** The onboarding-promise shelf: songs BY the picked artists, in pick order. */
+/** The onboarding-promise shelf: songs BY the picked artists, ordered and
+ *  proportioned by ACTUAL listening share (the shelf breathes the languages
+ *  the ears breathe — pick order only governs the unlistened tail). */
 async function buildForYou(
   p: NonNullable<ReturnType<typeof getProfile>>,
   rnd: () => number,
-  used?: Set<string>
+  used?: Set<string>,
+  shares: Array<{ lang: Lang; share: number }> = []
 ): Promise<Track[] | null> {
   // H4: the cache key now carries the listening signature too — real listening
   // changes re-roll the shelf; a profile re-save still re-rolls it as well.
-  const cacheKey = `${p.name}|${p.artists.map((a) => a.name).join("+")}|${p.langs.join("+")}|${listeningSignature()}`;
+  // The language-share slice makes a Telugu→Tamil (or back) listening shift
+  // re-roll the shelf even when the artist weights barely move.
+  const langSigPart = shares
+    .slice(0, 2)
+    .map((s) => `${s.lang}:${Math.round(s.share * 10)}`)
+    .join("+");
+  const cacheKey = `${p.name}|${p.artists.map((a) => a.name).join("+")}|${p.langs.join("+")}|${listeningSignature()}|${langSigPart}`;
   try {
     const played = new Set(topArtists(12).map((a) => a.trim().toLowerCase()));
     const cast = rotateBy(
@@ -478,13 +689,13 @@ async function buildForYou(
       cast.map(async (c, ci) => {
         let res = await searchApi(`${c.name} ${c.lang} songs`);
         let theirs = strictLangFilter(
-          res.filter((t) => t.duration >= 45 && isArtistTrack(t, c.name)),
+          guardFeedTracks(res.filter((t) => t.duration >= 45 && isArtistTrack(t, c.name))),
           p.langs
         );
         if (theirs.length < 3) {
           const plain = await searchApi(`${c.name} songs`).catch(() => [] as Track[]);
           const strict2 = strictLangFilter(
-            plain.filter((t) => t.duration >= 45 && isArtistTrack(t, c.name)),
+            guardFeedTracks(plain.filter((t) => t.duration >= 45 && isArtistTrack(t, c.name))),
             p.langs
           );
           if (strict2.length > theirs.length) theirs = strict2;
@@ -497,11 +708,31 @@ async function buildForYou(
     for (const r of settled) {
       if (r.status === "fulfilled" && r.value.group.length > 0) built.push(r.value);
     }
-    const langRank = new Map(p.langs.map((l, i) => [l, i]));
-    built.sort((a, b) => (langRank.get(a.lang) ?? 99) - (langRank.get(b.lang) ?? 99) || a.ci - b.ci);
+    // language rank: listening share first, profile pick order as the fallback
+    // (and for the languages nobody has listened to yet)
+    const langRank = new Map<Lang, number>();
+    if (shares.length > 0) {
+      shares.forEach((s, i) => langRank.set(s.lang, i));
+      let tail = shares.length;
+      for (const l of p.langs) if (!langRank.has(l)) langRank.set(l, 100 + tail++);
+    } else {
+      p.langs.forEach((l, i) => langRank.set(l, i));
+    }
+    built.sort((a, b) => (langRank.get(a.lang) ?? 999) - (langRank.get(b.lang) ?? 999) || a.ci - b.ci);
     const groups = built.map((b) => seededShuffle(b.group, rnd));
     const pool = roundRobin(groups, { take: 40 });
-    const locked = strictLangFilter(pool, p.langs);
+    // language proportion: the round-robin pool is re-drawn by listening share
+    // (a 90% Telugu listener gets a ~90% Telugu shelf) and re-sorted to the
+    // original round-robin rhythm. No shares yet (cold start) → pool untouched.
+    let ordered = pool;
+    if (shares.length > 0 && pool.length > 0) {
+      const draw = shareDraw(pool, shares, Math.min(pool.length, 28), rnd);
+      if (draw.length > 0) {
+        const poolIdx = new Map(pool.map((t, i) => [t.id, i] as const));
+        ordered = [...draw].sort((a, b) => (poolIdx.get(a.id) ?? 1e9) - (poolIdx.get(b.id) ?? 1e9));
+      }
+    }
+    const locked = strictLangFilter(ordered, p.langs);
     // ledger (Phase 3): what the earlier shelves already serve is skipped here;
     // a thin pool would rather repeat than leave the shelf empty.
     const unused = locked.filter((t) => !used?.has(t.id));
