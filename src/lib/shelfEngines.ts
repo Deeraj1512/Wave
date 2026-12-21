@@ -85,7 +85,7 @@ function blendedTrackWeight(weights: TasteWeights | null, id: string): number {
   return row ? combine(row, "blended") : 0;
 }
 
-// ── engine 1: Jump back in ────────────────────────────────────────────────────
+// ── engine 1: Jump back in ───────────────────────────────────────────────────
 
 /**
  * Local hour → part-of-day bucket: morning 5-11, afternoon 12-17, evening
@@ -221,7 +221,7 @@ export function heavyRotation(limit = 12, used?: Set<string>, catalogById?: Map<
   return picks;
 }
 
-// ── engine 3: More like [top momentum artist] ────────────────────────────
+// ── engine 3: More like [top momentum artist] ─────────────────────────────────
 
 /**
  * More like — one fresh artist lane woven into discovery (Phase 3, spec 3.2).
