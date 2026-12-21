@@ -29,7 +29,7 @@
 import type { Lang, Track } from "./types";
 import { detectTrackLang, trackLangOf } from "./langs";
 import { getProfile, profileArtists } from "./profile";
-import { recentPlays, topArtists } from "./history";
+import { recentPlays, topArtists, seededShuffle } from "./history";
 import { combine, tasteWeights } from "./tasteEngine/score";
 
 // ── rule 1: the feed's language set (STRICT) ─────────────────────────────────
@@ -115,6 +115,84 @@ export function inTaste(
   const l = trackLangOf(t);
   if (l === undefined) return false; // strict: unknown counts as outside
   return langs.includes(l);
+}
+
+// ── rule 2b: listening-share allocation (the feed follows what I PLAY) ──────
+
+/**
+ * Normalize a language-weight map into SHARES of listening (0..1, sorted
+ * dominant-first). The feed's allocation rules read these, not the raw
+ * weights: a listener whose last weeks are 90% Telugu must see a 90%-Telugu
+ * feed even though Telugu and Tamil were both selected at onboarding.
+ * Empty map (no listening yet) → [] — callers fall back to pick order.
+ */
+export function langShares(weights: Map<string, number>): Array<{ lang: Lang; share: number }> {
+  const total = [...weights.values()].reduce((s, w) => s + Math.max(0, w), 0);
+  if (total <= 0) return [];
+  return [...weights.entries()]
+    .filter(([l, w]) => Math.max(0, w) > 0)
+    .map(([lang, w]) => ({ lang: lang as Lang, share: Math.max(0, w) / total }))
+    .sort((a, b) => b.share - a.share);
+}
+
+/**
+ * Draw up to `k` rows from `pool` so each language's slice matches its real
+ * listening share — the proportional supply behind Quick-picks top-ups and
+ * the discovery shelf's catalog slice. Languages with a ≥8% share always get
+ * at least one row when their bucket has one (a selected language never
+ * vanishes entirely); a 0-share language gets nothing (selected but not
+ * listened → the feed follows the ears, not the checkbox). Unknown-language
+ * rows fill only leftover slots. Deterministic per build via `rnd`.
+ */
+export function shareDraw<T extends { lang?: Lang; title: string; artist?: string }>(
+  pool: T[],
+  shares: Array<{ lang: Lang; share: number }>,
+  k: number,
+  rnd: () => number
+): T[] {
+  if (k <= 0) return [];
+  if (pool.length === 0) return [];
+  if (shares.length === 0) return seededShuffle(pool, rnd).slice(0, k);
+  const byLang = new Map<Lang, T[]>();
+  const rest: T[] = [];
+  for (const t of pool) {
+    const l = t.lang ?? trackLangOf(t);
+    if (l === undefined) {
+      rest.push(t);
+      continue;
+    }
+    const list = byLang.get(l);
+    if (list) list.push(t);
+    else byLang.set(l, [t]);
+  }
+  const wTotal = shares.reduce((s, x) => s + x.share, 0) || 1;
+  const picked = new Set<string>();
+  const keyOfRow = (t: T) => `${t.title.toLowerCase().trim()}|${(t.artist ?? "").split(",")[0].toLowerCase().trim()}`;
+  const out: T[] = [];
+  for (const { lang, share } of shares) {
+    let target = Math.round((share / wTotal) * k);
+    if (share / wTotal >= 0.08 && target === 0) target = 1; // small-but-real share keeps a token presence
+    if (target <= 0) continue;
+    const bucket = byLang.get(lang) ?? [];
+    for (const t of seededShuffle(bucket, rnd)) {
+      if (out.length >= k || target <= 0) break;
+      const key = keyOfRow(t);
+      if (picked.has(key)) continue;
+      picked.add(key);
+      out.push(t);
+      target--;
+    }
+  }
+  if (out.length < k && rest.length > 0) {
+    for (const t of seededShuffle(rest, rnd)) {
+      if (out.length >= k) break;
+      const key = keyOfRow(t);
+      if (picked.has(key)) continue;
+      picked.add(key);
+      out.push(t);
+    }
+  }
+  return out;
 }
 
 // ── rule 3: taste order for shelves ─────────────────────────────────────────
