@@ -37,6 +37,7 @@ import { goToArtist } from "@/lib/goToArtist";
 import { artistImage, radioArtists } from "@/lib/artistCatalog";
 import { getProfile, profileVersion, subscribeProfile } from "@/lib/profile";
 import { strictLangFilter } from "@/lib/taste";
+import { guardFeedTracks } from "@/lib/feedGuard";
 import { seededShuffle } from "@/lib/history";
 import {
   ensureFeedBuilt,
@@ -363,7 +364,10 @@ export function HomeScreen() {
           const plain = await searchApi(base).catch(() => [] as Track[]);
           ts = [...ts, ...strictLangFilter(plain, feed.feedL)]; // no presumption on the unprefixed query
         }
-        if (alive) setMoodMix(seededShuffle(uniq(ts), feed.rnd).slice(0, 28)); // 7 swipe pages × 4 rows
+        // the feed contract holds for mood mixes too: only real, full-length
+        // originals may serve (searchResults carry durations — the guard's
+        // Shorts/compilation checks bite here)
+        if (alive) setMoodMix(guardFeedTracks(seededShuffle(uniq(ts), feed.rnd)).slice(0, 28)); // 7 swipe pages × 4 rows
       } catch {
         if (alive) setMoodMix([]);
       }

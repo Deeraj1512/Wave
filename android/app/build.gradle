@@ -12,11 +12,12 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         // Version reset (the user's ask): the CI-run-number ladder reached ~119,
-        // so the counter is refreshed — fixed base version from here on.
-        // NOTE: installing this over an existing higher versionCode build needs a
-        // one-time uninstall of the old app first (Android blocks downgrades).
-        versionCode 1
-        versionName "1.0.0"
+        // so the counter was refreshed to a fixed base. Bumped manually per
+        // release so each new APK installs cleanly over the previous one.
+        // NOTE: installing over a build with a HIGHER versionCode still needs a
+        // one-time uninstall first (Android blocks downgrades).
+        versionCode 2
+        versionName "1.0.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
