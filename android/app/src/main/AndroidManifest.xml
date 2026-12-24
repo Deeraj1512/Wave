@@ -73,5 +73,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- pull-to-refresh haptic tick when the gesture arms (navigator.vibrate) -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Voice search: the mic in the search bar drives Android's speech
+         recognizer (WaveSpeechPlugin) — the recognizer reads the mic, the
+         runtime ask happens at first use -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 </manifest>
