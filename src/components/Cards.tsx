@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Disc3, ListPlus, ListStart, Mic2, MoreVertical, Music, Play, Radio } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { Track } from "@/lib/types";
@@ -14,23 +14,91 @@ import { AddToPlaylistSheet, DownloadMenuItem } from "./PlayerMenus";
 import { Cover } from "./Cover";
 
 /**
+ * Long-press on the artwork ("profile photo") — YouTube-Music's hidden per-song
+ * menu. A ~450ms still hold opens the sheet; a move beyond 10px (a swipe of the
+ * paged shelf), a release, or a cancel before that never fires it. `didFire()`
+ * lets the tap handler swallow the click Android fires after a long-press, so
+ * holding the art never starts playback.
+ */
+const LONG_PRESS_MS = 450;
+function useLongPress(onFire: () => void) {
+  const timer = useRef<number | null>(null);
+  const fired = useRef(false);
+  const startXY = useRef<[number, number]>([0, 0]);
+  const clear = () => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  };
+  const onPointerDown = (e: ReactPointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    fired.current = false;
+    startXY.current = [e.clientX, e.clientY];
+    clear();
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      fired.current = true;
+      try {
+        navigator.vibrate?.(12); // the "sheet opened" tick (VIBRATE is in the manifest)
+      } catch {
+        /* vibration is a nicety, never a failure */
+      }
+      onFire();
+    }, LONG_PRESS_MS);
+  };
+  const onPointerMove = (e: ReactPointerEvent) => {
+    if (timer.current === null) return;
+    const [x0, y0] = startXY.current;
+    if (Math.abs(e.clientX - x0) > 10 || Math.abs(e.clientY - y0) > 10) clear(); // a scroll, not a hold
+  };
+  const onPointerEnd = () => clear();
+  const didFire = () => fired.current;
+  return { onPointerDown, onPointerMove, onPointerUp: onPointerEnd, onPointerCancel: onPointerEnd, didFire };
+}
+
+/**
  * The song three-dot menu — Play next · Add to queue · Add to playlist · Go to
  * album · Go to artist · Start radio — shared by every card surface (Quick picks, home
  * shelves, Explore) so the queue + library + album actions follow the song
  * wherever it appears (TrackRow carries the same menu for lists).
+ *
+ * Quick-pick surfaces open it by LONG-PRESS on the artwork instead of a visible
+ * ⋮ button: `anchorOnly` renders the trigger as an invisible, non-interactive
+ * anchor (still positioned over the card so the sheet lands in the right
+ * place), and `open`/`onOpenChange` hand the open state to the long-press.
  */
-function SongCardMenu({ track }: { track: Track }) {
+function SongCardMenu({
+  track,
+  open,
+  onOpenChange,
+  anchorOnly,
+}: {
+  track: Track;
+  /** controlled open state (long-press surfaces); omitted → the ⋮ trigger owns it */
+  open?: boolean;
+  onOpenChange?: (o: boolean) => void;
+  /** trigger becomes an invisible anchor — for long-press-opened sheets */
+  anchorOnly?: boolean;
+}) {
   const { playNext, addToQueue, startRadio } = usePlayer();
   const { toast } = useToast();
+  const [selfOpen, setSelfOpen] = useState(false);
   const [plOpen, setPlOpen] = useState(false);
+  const isOpen = open ?? selfOpen;
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu open={isOpen} onOpenChange={(o) => (onOpenChange ? onOpenChange(o) : setSelfOpen(o))}>
       <DropdownMenuTrigger asChild>
         <button
           onClick={(e) => e.stopPropagation()}
-          aria-label={`More options for ${track.title}`}
-          className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white focus:opacity-100"
+          aria-hidden={anchorOnly || undefined}
+          tabIndex={anchorOnly ? -1 : undefined}
+          aria-label={anchorOnly ? undefined : `More options for ${track.title}`}
+          className={cn(
+            "flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white focus:opacity-100",
+            anchorOnly && "pointer-events-none absolute inset-0 opacity-0"
+          )}
         >
           <MoreVertical className="h-4 w-4" />
         </button>
@@ -128,9 +196,10 @@ export function SongCard({ track, context, radio }: { track: Track; context?: Tr
   );
 }
 
-// Compact quick-pick tile (horizontal) — a recommendation surface, so tapping one
-// starts the song's own radio, not the tile list (YTM parity). The ⋮ lives at the
-// tile's right edge (hover on desktop, always visible on touch).
+// Compact quick-pick row — a recommendation surface, so tapping one
+// starts the song's own radio, not the tile list (YTM parity). The song menu
+// (Play next · Add to queue · …) opens by LONG-PRESS on the artwork — the ⋮
+// button is gone from these rows (user's exact directive).
 // `showPlays` renders YTM's list-row subline "Artist · 969M plays" (explore pages).
 export function QuickPick({ track, className, showPlays }: { track: Track; className?: string; showPlays?: boolean }) {
   const { playRadio, current } = usePlayer();
@@ -140,20 +209,36 @@ export function QuickPick({ track, className, showPlays }: { track: Track; class
     showPlays && track.plays && track.plays !== "0K"
       ? `${track.artist || track.album} · ${track.plays} plays`
       : track.artist || track.album;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const lp = useLongPress(() => setMenuOpen(true));
+  const { didFire, ...lpHandlers } = lp;
   return (
     <div
       className={cn(
-        "group flex h-16 items-center gap-1 overflow-hidden rounded-lg bg-surface-2 pr-1.5 text-left transition hover:bg-surface-3",
+        "group relative flex h-16 items-center gap-1 overflow-hidden rounded-lg bg-surface-2 pr-1.5 text-left transition hover:bg-surface-3",
         active && "bg-surface-3 ring-1 ring-white/25",
         className
       )}
     >
       <button
         onClick={() => playRadio(track, `${track.title} radio`)}
+        onClickCapture={(e) => {
+          if (didFire()) {
+            // the long-press already opened the sheet — this trailing click must not play
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
         className="flex h-full min-w-0 flex-1 items-center gap-3 overflow-hidden text-left"
         aria-label={`Play ${track.title}`}
       >
-        <Cover from={track.colors[0]} to={track.colors[1]} seed={track.id} cover={cover} glyphSize="text-xl" rounded="rounded-none" className="h-full w-16 shrink-0 shadow-none" />
+        <span
+          className="h-full w-16 shrink-0"
+          onContextMenu={(e) => e.preventDefault()}
+          {...lpHandlers}
+        >
+          <Cover from={track.colors[0]} to={track.colors[1]} seed={track.id} cover={cover} glyphSize="text-xl" rounded="rounded-none" className="h-full w-full shadow-none" />
+        </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">{track.title}</span>
           <span className="block truncate text-xs text-muted-foreground">{subline}</span>
@@ -162,9 +247,8 @@ export function QuickPick({ track, className, showPlays }: { track: Track; class
           <Play className="h-4 w-4 fill-foreground text-foreground" />
         </span>
       </button>
-      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/30 sm:bg-transparent">
-        <SongCardMenu track={track} />
-      </span>
+      {/* the song sheet: anchor-only trigger, opened by the artwork long-press */}
+      <SongCardMenu track={track} anchorOnly open={menuOpen} onOpenChange={setMenuOpen} />
     </div>
   );
 }
@@ -172,32 +256,50 @@ export function QuickPick({ track, className, showPlays }: { track: Track; class
 // Speed-dial matrix cell — YTM's Speed dial: square art, tight radius, title (+
 // artist) underneath, nothing else. Recommendation surface → tap starts the
 // song's own radio (same single-tap semantics as every other home card).
+// Long-press on the art opens the song sheet (Play next · Add to queue · …) —
+// the tile itself stays chrome-free (no visible ⋮).
 export function SpeedDialTile({ track }: { track: Track }) {
   const { playRadio } = usePlayer();
   const cover = useCover(track);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const lp = useLongPress(() => setMenuOpen(true));
+  const { didFire, ...lpHandlers } = lp;
   return (
-    <button
-      onClick={() => playRadio(track, `${track.title} radio`)}
-      className="group block w-full text-left"
-      aria-label={`Play ${track.title} by ${track.artist}`}
-    >
-      <div className="relative">
-        <Cover
-          from={track.colors[0]}
-          to={track.colors[1]}
-          seed={track.id}
-          cover={cover}
-          rounded="rounded-lg"
-          className="aspect-square w-full"
-        />
-        <span className="absolute bottom-2 right-2 flex h-9 w-9 translate-y-1.5 items-center justify-center rounded-full bg-[var(--accent)] opacity-0 shadow-xl shadow-black/40 transition-all duration-200 group-hover:translate-y-0 group-hover:opacity-100">
-          <Play className="h-4 w-4 fill-black text-black" />
-        </span>
-      </div>
-      <p className="mt-2 truncate text-[13px] font-medium text-foreground">{track.title}</p>
-      {(track.artist || track.album) && (
-        <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{track.artist || track.album}</p>
-      )}
-    </button>
+    <div className="relative">
+      <button
+        onClick={() => playRadio(track, `${track.title} radio`)}
+        onClickCapture={(e) => {
+          if (didFire()) {
+            // the long-press already opened the sheet — this trailing click must not play
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
+        className="group block w-full text-left"
+        aria-label={`Play ${track.title} by ${track.artist}`}
+      >
+        <div className="relative">
+          <span className="block" onContextMenu={(e) => e.preventDefault()} {...lpHandlers}>
+            <Cover
+              from={track.colors[0]}
+              to={track.colors[1]}
+              seed={track.id}
+              cover={cover}
+              rounded="rounded-lg"
+              className="aspect-square w-full"
+            />
+          </span>
+          <span className="pointer-events-none absolute bottom-2 right-2 flex h-9 w-9 translate-y-1.5 items-center justify-center rounded-full bg-[var(--accent)] opacity-0 shadow-xl shadow-black/40 transition-all duration-200 group-hover:translate-y-0 group-hover:opacity-100">
+            <Play className="h-4 w-4 fill-black text-black" />
+          </span>
+        </div>
+        <p className="mt-2 truncate text-[13px] font-medium text-foreground">{track.title}</p>
+        {(track.artist || track.album) && (
+          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{track.artist || track.album}</p>
+        )}
+      </button>
+      {/* the song sheet: anchor-only trigger, opened by the artwork long-press */}
+      <SongCardMenu track={track} anchorOnly open={menuOpen} onOpenChange={setMenuOpen} />
+    </div>
   );
 }
