@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState, useEffect } from "react";
-import { Clock, Disc3, Loader2, Mic2, Play, Search, WifiOff, X } from "lucide-react";
+import { Clock, Disc3, Loader2, Mic, Mic2, Play, Search, WifiOff, X } from "lucide-react";
 import { TrackRow } from "../TrackRow";
 import { Cover } from "../Cover";
 import { GENRE_TILES, colorFor } from "@/lib/data";
@@ -25,6 +25,7 @@ import { useToast } from "@/hooks/use-toast";
 import { usePlayer } from "@/lib/player";
 import type { Track } from "@/lib/types";
 import { goToArtist } from "@/lib/goToArtist";
+import { startVoiceSearch, stopVoiceSearch, type VoiceError } from "@/lib/voice";
 import { AlbumView } from "./AlbumView";
 
 const RECENT_KEY = "wave.recentSearches"; // legacy-key reads ride storageMigrate
@@ -102,6 +103,58 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
 
   // real recent searches — restored after mount (hydration-safe), updated on success
   const [recent, setRecent] = useState<string[]>([]);
+
+  // ── Voice search — the mic in the empty search bar (YouTube-Music style). ──
+  // Tap → the device listens → the transcript lands in the field as a COMMITTED
+  // search: setQ() drives the normal debounced effect (q is its dependency) and
+  // commitRecent() records it like Enter does — a spoken query is a real query.
+  const [listening, setListening] = useState(false);
+  const listeningRef = useRef(false);
+  const micToast = (code: VoiceError) => {
+    const map: Record<VoiceError, string> = {
+      denied: "Allow microphone access to search by voice",
+      timeout: "Didn't hear anything — tap the mic and speak",
+      "no-match": "Couldn't make that out — try again",
+      network: "Voice search needs a connection",
+      busy: "Already listening…",
+      unavailable: "Voice search isn't available on this device",
+    };
+    toast({ title: map[code], duration: 2500 });
+  };
+  const startVoice = () => {
+    if (listeningRef.current) return;
+    listeningRef.current = true;
+    setListening(true);
+    startVoiceSearch()
+      .then((t) => {
+        if (!listeningRef.current) return; // stopped before the result arrived
+        const transcript = t.trim();
+        if (transcript) {
+          setQ(transcript);
+          commitRecent(transcript);
+        } else {
+          micToast("no-match");
+        }
+      })
+      .catch((code: VoiceError) => {
+        if (listeningRef.current) micToast(code);
+      })
+      .finally(() => {
+        listeningRef.current = false;
+        setListening(false);
+      });
+  };
+  const stopVoice = () => {
+    listeningRef.current = false; // late results/Errors become no-ops (guards above)
+    setListening(false);
+    stopVoiceSearch();
+  };
+  // leaving the search screen mid-listen must never leave the mic hot
+  useEffect(() => {
+    return () => {
+      if (listeningRef.current) stopVoiceSearch();
+    };
+  }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -442,10 +495,30 @@ export function SearchScreen({ initialQuery, seedKey }: { initialQuery?: string;
             onKeyDown={(e) => {
               if (e.key === "Enter") commitRecent();
             }}
-            placeholder="Search songs, albums, artists…"
+            placeholder={listening ? "Listening… say a song, artist or movie name" : "Search songs, albums, artists…"}
             className="w-full bg-transparent text-[15px] font-medium text-foreground outline-none placeholder:text-muted-foreground focus-visible:outline-none"
             aria-label="Search"
           />
+          {/* the mic lives in the empty bar — YouTube-Music's exact placement;
+              while listening it pulses and tapping it stops the recognizer. */}
+          {!q &&
+            (listening ? (
+              <button
+                onClick={stopVoice}
+                aria-label="Stop voice search"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-surface-3"
+              >
+                <Mic className="h-5 w-5 animate-pulse text-[var(--accent)]" />
+              </button>
+            ) : (
+              <button
+                onClick={startVoice}
+                aria-label="Search by voice"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-surface-3"
+              >
+                <Mic className="h-5 w-5 text-muted-foreground" />
+              </button>
+            ))}
           {q && (
             <button onClick={() => setQ("")} aria-label="Clear search" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-surface-3">
               <X className="h-4 w-4 text-muted-foreground" />
