@@ -23,6 +23,11 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void load() {
         registerPlugin(WaveAudioPlugin.class);
+        // Voice search — the mic in the search bar drives Android's built-in
+        // speech recognizer (webkitSpeechRecognition does not exist inside the
+        // WebView, so recognition must be native). Registered BEFORE super.load()
+        // like WaveAudio — the bridge consumes the plugin list exactly once.
+        registerPlugin(WaveSpeechPlugin.class);
         super.load();
     }
 
