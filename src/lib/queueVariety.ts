@@ -157,7 +157,7 @@ export function isStaleSession(savedAt: unknown): boolean {
   return typeof savedAt === "number" && Date.now() - savedAt > QUEUE_STALE_MS;
 }
 
-// ── the 12-hour bucket rotation ──────────────────────────────────────────────
+// ── the 4-hour bucket rotation ──────────────────────────────────────────────
 //
 // filterFresh solved "yesterday's queue must not return tomorrow" for songs the
 // listener actually HEARD — but YouTube's mix list is FIXED per seed: a pool
@@ -165,16 +165,18 @@ export function isStaleSession(savedAt: unknown): boolean {
 // played came back forever (they are never "heard", so filterFresh never
 // excludes them, and the deterministic re-ranking reproduced the identical
 // block). bucketRotate() is the missing half: EVERY fetched pool is
-// re-permuted per 12-hour bucket — stable inside the window (the queue keeps
+// re-permuted per 4-hour bucket — stable inside the window (the queue keeps
 // its flow while you listen), genuinely different after it (the never-played
 // tail of the fixed mix finally rotates). The permutation is not a bare
 // shuffle: it is FUSED with the song's mood/artist match against the seed and
 // the listener's taste weights, so rotation reshuffles the tail without
 // ever burying the songs that actually fit the moment.
 
-/** One rotation bucket = 12 hours. Epoch-aligned: stable within the window,
+/** One rotation bucket = 4 hours (user's call: the 12h window kept re-serving
+ *  the same permuted pool on every re-open — the rotation now turns 3× more
+ *  often). Epoch-aligned: stable within the window,
  *  hard-switches after it (no timers, no storage — the clock is the state). */
-export const BUCKET_MS = 12 * 60 * 60 * 1000; // 12h
+export const BUCKET_MS = 4 * 60 * 60 * 1000; // 4h
 
 /** The bucket the given instant (default: now) falls into. Exported so tests
  *  and the device checks can pin a bucket and assert stability across it. */
@@ -241,7 +243,7 @@ export interface BucketRotateOpts {
 }
 
 /**
- * Re-permute a fetched radio pool for the CURRENT 12-hour bucket.
+ * Re-permute a fetched radio pool for the CURRENT 4-hour bucket.
  *
  * Deterministic: same pool + same bucket ⇒ the exact same order (the queue
  * keeps its flow inside the window); a new bucket reseeds the permutation ⇒ a
