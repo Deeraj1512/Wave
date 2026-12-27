@@ -1,8 +1,8 @@
 /**
- * Radio-block builder — the VIBE + LANGUAGE rules of the queue, as pure
+ * Radio-block builder — the LANGUAGE + ENERGY rules of the queue, as pure
  * functions (no React, no player state) so they're unit-testable.
  *
- * Two laws the user set for every queue:
+ * Three laws the user set for every queue:
  *
  * 1. LANGUAGE BARRIER — hard. A radio block lives ENTIRELY in the played
  *    song's language (or the language chip the user explicitly tapped).
@@ -15,15 +15,25 @@
  *    song itself, so undetectable rows are overwhelmingly in-language.
  *    extendRadio tops thin blocks up with same-language searches instead.
  *
- * 2. VIBE MATCH — the block leads with the seed's own world: songs from the
+ * 2. CLEAN SINGLES — the block plays only clean, single ORIGINAL tracks: no
+ *    mashups, no lofi/slowed/nightcore re-edits, no remixes, no jukeboxes,
+ *    no back-to-backs, no karaoke/covers, no spoken Shorts. Re-edits hide in
+ *    the HEAD of a title just like compilations do (feedGuard.ts), so the
+ *    queue reads the whole title the same strict way.
+ *
+ * 3. VIBE MATCH — the block leads with the seed's own world: songs from the
  *    same movie/album (same soundtrack = same vibe), then the seed's
- *    artist/composer, then the related Mix. Nothing from the listener's
+ *    artist/composer, then the related Mix — and when the caller hands a
+ *    vibe gate (vibe.ts), mismatched energies are pushed to the back or
+ *    dropped: a melody session never takes a mass beat mid-flow, a party
+ *    session never dies under a sad ballad. Nothing from the listener's
  *    history is injected — the queue follows the SONG, not the charts
  *    (the familiar-artist front-loading was removed; Familiar leaning exists
  *    only in the queue's explicit Familiar chip, which the user picks).
  */
 
 import type { Lang, Track } from "./types";
+import { vibeFilter, type VibeSignal } from "./vibe";
 
 /** "(Telugu)", "(From "Aashiqui 2")", "– Hindi", version suffixes — noise hiding that two titles are the same song. */
 export const TITLE_NOISE_RE =
@@ -58,25 +68,68 @@ function albumOf(t: Track): string {
 }
 
 /**
+ * Queue-grade re-edit / non-single patterns — the CLEAN SINGLES law. Unlike
+ * the search filter's tail-only anatomy (yt/filters.ts), a queued-for-playback
+ * row can afford the strict whole-title reading: these words ANYWHERE mean
+ * the row is not the clean original single. Deliberately NARROWER than the
+ * feed's compilation list: official uploads titled "… Full Video Song" are
+ * real songs and must keep playing — only re-edits, re-recordings and
+ * list/continuous formats are dropped.
+ */
+const QUEUE_REEDIT_RE: RegExp[] = [
+  /\bmashups?\b/i,
+  /\bmedleys?\b/i,
+  /\bjukebox\b/i,
+  /\bnon[-\s]?stop\b/i,
+  /\bback\s+to\s+back\b/i,
+  /\blo[-\s]?fi\b/i,
+  /\bslowed\b|\breverb\b|\bsped\s?up\b|\bnightcore\b|\b8d\b|\bbass\s?boosted\b/i,
+  /\bremix(?:es|ed)?\b/i,
+  /\bmix(?:es)?\b/i,
+  /\bkaraoke\b|\b(?:cover|unplugged)\s+version\b/i,
+  /\b(?:female|male|sad|lofi|slowed)\s+version\b/i,
+  /\btop\s*\d+\b/i,
+  /\b(?:best|top)\s+(?:songs?|hits?|melodies?|gaane|paatalu|romantic|love|sad|dance|party)\b/i,
+  /\bcompilation\b|\bcollection\b|\bcountdown\b/i,
+];
+
+/** Is this row a clean single original track for the QUEUE? (Best-effort:
+ * duration 0 / unknown passes the length checks — radio rows that never
+ * reported a length are overwhelmingly real songs.) */
+export function isCleanSingle(t: { title?: string; duration?: number }): boolean {
+  if (!t || !t.title) return false;
+  for (const re of QUEUE_REEDIT_RE) if (re.test(t.title)) return false;
+  const d = t.duration ?? 0;
+  if (d > 0 && d < 60) return false; // spoken Shorts, teasers, interludes
+  return true;
+}
+
+/**
  * Language-detect + vibe-order a raw radio pool into one block.
  *
  * `forcedLang` is the user's EXPLICIT language chip (lang:<X>) — when set it
  * overrides the seed's own language (the user asked for that queue, so it is
  * not drift). Without it the block locks to the played song's language.
+ * `vibe` is the seed's ACTIVE vibe gate (vibe.ts) — when present, mismatched
+ * energies are demoted to the back or dropped (strictness rides the gate).
  */
 export function relateBlock(
   seed: Track,
   pool: Track[],
   langOf: (t: Track) => Lang | undefined,
-  forcedLang?: Lang
+  forcedLang?: Lang,
+  vibe?: VibeSignal | null
 ): Track[] {
   const lang = forcedLang ?? langOf(seed);
-  if (!lang) return promoteSeedArtist(seed, pool);
+  // the CLEAN SINGLES net runs before everything — a re-edit never earns a
+  // front row by sharing the seed's album or artist
+  const clean = pool.filter(isCleanSingle);
+  if (!lang) return vibeApply(promoteSeedArtist(seed, clean), vibe);
   const seedBase = baseTitle(seed.title);
   const isVariant = (t: Track) => baseTitle(t.title) === seedBase;
 
   // the barrier: only in-language + undetectable survive; everything else is dropped
-  const keep = pool.filter((t) => {
+  const keep = clean.filter((t) => {
     const l = langOf(t);
     if (l !== undefined && l !== lang) return false; // another language — dropped, hard
     return !isVariant(t); // same song in another language — drift, dropped
@@ -92,7 +145,15 @@ export function relateBlock(
     if (isMate && mates.length < 4) mates.push(t);
     else rest.push(t);
   }
-  return [...mates, ...promoteSeedArtist(seed, rest)];
+  // the vibe gate runs LAST so a mismatched seed-artist track stays demoted
+  // (a film composer's catalog spans every energy — the credit alone must not
+  // resurrect a row the energy law pushed out)
+  return vibeApply([...mates, ...promoteSeedArtist(seed, rest)], vibe);
+}
+
+/** The vibe gate is optional — without it the block keeps its legacy order. */
+function vibeApply(pool: Track[], vibe?: VibeSignal | null): Track[] {
+  return vibe ? vibeFilter(vibe, pool, vibe.strictness ?? 1) : pool;
 }
 
 /**

@@ -5,8 +5,9 @@ import type { Lang, Track } from "./types";
 import { audioUrlFor, radioApi, searchApi, IS_NATIVE, resolveNativeAudio, invalidateNativeAudio, browserSupportsOpus, lastSearchQueryRef } from "./api";
 import { notifyPlayState, notifyNativeMedia, notifyNativeProgress, notifyNativeModes, getNativePlaybackState, getNativeAudioProxy, type NativeQueueItem } from "./nativeBackground";
 import { recordPlay, topArtists } from "./history";
-import { detectTrackLang, inferLiveLang } from "./langs";
+import { detectTrackLang, inferLiveLang, trackLangOf } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession, bucketRotate } from "./queueVariety";
+import { seedVibe, vibeOf, type VibeSignal } from "./vibe";
 import { familiarSet } from "./taste";
 import { writeEvent, fold, writeAlias, aliasKey, type TasteEvent, type TasteEventKind } from "./tasteEngine/store";
 import { tasteWeights, combine } from "./tasteEngine/score";
@@ -47,6 +48,9 @@ if (typeof window !== "undefined") migrateLegacyStorage();
 /** a real YouTube videoId: exactly 11 url-safe chars (mock catalog ids are "t01"-style) */
 const VIDEO_ID_RE = /^[\w-]{11}$/;
 const JUNK_RE = /\bremix\b|\bmashup\b|\binstrumental\b|\bkaraoke\b|\bcover\b|\bslowed\b|\breverb\b|\bsped\s?up\b|\b8d\b|\bnightcore\b|\bjukebox\b|\blofi\b/i;
+
+/** How long an early radio skip stays a live "tighten the vibe filter" signal. */
+const VIBE_TIGHTEN_MS = 15 * 60 * 1000;
 
 /**
  * A task the page can STILL run in the background. Chromium freezes setTimeout/
@@ -325,10 +329,22 @@ async function sameLangTopUp(seed: Track, langOf: (t: Track) => Lang | undefined
  * a radio seeded by a Telugu song STAYS Telugu — other languages are dropped
  * outright, never kept as filler when the pool is thin (thin pools are topped
  * up with same-language searches instead). See queueBlock.ts relateBlock.
+ *
+ * Detection runs the STRICT ladder (langs.trackLangOf: frozen field → explicit
+ * marker → native script → movie/album fact → romanized title words → decisive
+ * artist dominance), so dubbed/other-language rows that hide behind a plain
+ * romanized title are still caught and dropped. Rows the ladder can't answer
+ * fall back to the seed-biased artist profile (an artist who sings the seed's
+ * language keeps their rows in-language; a foreign-only artist stays a drift
+ * marker) — undetected rows stay, and the barrier + top-ups handle the rest.
  */
 function langLockFor(seed: Track): (t: Track) => Lang | undefined {
-  const seedLang = detectTrackLang(seed) ?? inferLiveLang(seed);
-  return (t: Track) => detectTrackLang(t) ?? inferLiveLang(t, seedLang);
+  const seedLang = trackLangOf(seed) ?? inferLiveLang(seed);
+  return (t: Track): Lang | undefined => {
+    const strict = trackLangOf(t);
+    if (strict) return strict;
+    return inferLiveLang(t, seedLang);
+  };
 }
 
 /**
@@ -608,6 +624,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const extendRadioRef = useRef<() => Promise<number>>(async () => 0);
   /** order of the upcoming non-manual block before shuffle — restored when shuffle turns off */
   const savedOrderRef = useRef<QTrack[] | null>(null);
+  /** Early-skip memory for the VIBE law: a radio row abandoned at <30s says
+   *  "this song's energy didn't fit" — the next autoplay batches tighten the
+   *  vibe gate for ~15 minutes (only when the skipped lane differs from the
+   *  current seed's lane; the user rejecting the session's own lane just
+   *  means they're done with that lane, not that the gate should strangle it). */
+  const vibeSkipsRef = useRef<Array<{ id: string; lane: string | null; at: number }>>([]);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -1755,6 +1777,48 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     void runRadioSpliceRef.current(req.seed, req.uid, req.epoch);
   }, []);
 
+  /** A radio row abandoned at <30s — remember its lane so the next autoplay
+   *  batch can tighten the vibe gate against it (the skip says the energy
+   *  drifted). Only the most recent signals matter, so the memory is capped. */
+  const noteEarlySkip = useCallback((t: Track) => {
+    try {
+      const lane = vibeOf(t)?.lane ?? null;
+      const arr = vibeSkipsRef.current.filter((e) => Date.now() - e.at < VIBE_TIGHTEN_MS && e.id !== t.id);
+      arr.push({ id: t.id, lane, at: Date.now() });
+      vibeSkipsRef.current = arr.slice(-6);
+    } catch {
+      /* the tightener must never disturb playback */
+    }
+  }, []);
+
+  /**
+   * The seed's ACTIVE vibe gate for an autoplay build (vibe.ts): the seed's own
+   * lane (title/album/artist keywords), falling back to the RDAMVM neighborhood
+   * vote when the seed itself carries no mood words. Recent early radio skips
+   * in a lane OTHER than the seed's tighten the gate (strictness 2 — mild
+   * mismatches dropped outright): the user just showed the queue what doesn't
+   * fit. Skips IN the seed's own lane mean the listener is done with that
+   * session lane — those signals are dropped and the gate stays normal.
+   */
+  const vibeGateFor = useCallback((seed: Track, pool: Track[], opts?: { partyOverride?: boolean }): VibeSignal | null => {
+    try {
+      if (opts?.partyOverride) return null; // the party chip is an explicit energy request — never fight it
+      const gate = seedVibe(seed, pool);
+      if (!gate) return null; // no lane to defend — the gate stays out of the way
+      const now = Date.now();
+      const recent = vibeSkipsRef.current.filter((e) => now - e.at < VIBE_TIGHTEN_MS && e.id !== seed.id);
+      if (recent.length === 0) return gate;
+      const rejectedOtherLane = recent.some((e) => e.lane !== null && e.lane !== gate.lane);
+      if (!rejectedOtherLane) {
+        vibeSkipsRef.current = []; // they are skipping the session lane itself — stale signals, drop them
+        return gate;
+      }
+      return { lane: gate.lane, strength: Math.max(gate.strength, 0.85), strictness: 2 };
+    } catch {
+      return null; // the gate must never disturb playback
+    }
+  }, []);
+
   /**
    * 1.5 — the startRadio splice fetch, shared by the direct tap and the deferred
    * pending request. Splices a seed-matched radio block right after the requested
@@ -1770,13 +1834,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const run = (async (): Promise<number> => {
       try {
         const tracks = await radioApi(t.id, { title: t.title, artist: t.artist });
-        // 12h bucket rotation (batch): YouTube's mix list is FIXED per seed —
+        // 4h bucket rotation (batch): YouTube's mix list is FIXED per seed —
         // the same ~50 songs in the same order, forever. Rotate the fetched
         // pool per bucket so the never-played tail genuinely changes after the
         // window while the block stays stable inside it. Taste/artist/mood
         // fusion keeps the front of the block matched to the seed and listener.
         const rotated = bucketRotate(tracks, { seedArtist: t.artist, seedTitle: t.title, taste: bucketTasteOf() });
         const exclude = new Set(queueRef.current.map((x) => x.id));
+        // the tapped song's own energy locks the block (vibe.ts): "Start radio"
+        // on a melody keeps the block melody, on a banger keeps it bangers —
+        // and recent early skips tighten the gate against rejected lanes
+        const gate = vibeGateFor(t, rotated);
         // same variety pipeline as the autoplay blocks — INCLUDING the hard
         // language barrier (this path used to skip it: menu-started radios
         // were the #1 source of other-language songs in the queue)
@@ -1784,7 +1852,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             filterFresh(
               balancedShuffle(
                 capArtists(
-                  relateBlock(t, rotated, langLockFor(t)).filter((x) => !exclude.has(x.id) && x.id !== t.id),
+                  relateBlock(t, rotated, langLockFor(t), undefined, gate).filter((x) => !exclude.has(x.id) && x.id !== t.id),
                   t.artist
                 )
               )
@@ -1814,7 +1882,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     })();
     radioInFlightRef.current = run;
     await run;
-  }, [runPendingRadioStart]);
+  }, [runPendingRadioStart, vibeGateFor]);
   useEffect(() => {
     runRadioSpliceRef.current = runRadioSplice;
   }, [runRadioSplice]);
@@ -1882,19 +1950,34 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // order, taking each slot's share while skipping ids or base titles
         // another slot already took or the queue already holds.
         const haveBases = new Set(q.map((x) => baseTitle(x.title))); // blocks the same song in another language
-        // 12h bucket rotation (batch): EVERY fetched pool is re-permuted per
+        // 4h bucket rotation (batch): EVERY fetched pool is re-permuted per
         // bucket BEFORE the quota merge — a fixed per-seed mix stops meaning a
         // fixed block: the never-played tail rotates while the window holds,
         // fused with taste + the seed's artist/mood so fit still leads.
         const tasteOf = bucketTasteOf();
+        // STRICT LANGUAGE LOCK (the user's rule): every autoplay song stays in
+        // the playing song's language — affinity seeds drawn from the listener's
+        // OTHER languages (their profile may hold several) must not spend block
+        // quota on rows the barrier would only drop. Each slot's pool is filtered
+        // to the seed's language BEFORE the quota merge; undetected rows still
+        // pass (relateBlock stays the final authority), and slots that come up
+        // empty leave the weight pool so their quota redistributes in-language.
+        const langOf = langLockFor(seedTrack);
+        const seedLang = langOf(seedTrack);
         const fetchedSlots = fetchSlots.map((s, i) => {
           const r = settledPools[i];
+          const rotated =
+            r && r.status === "fulfilled"
+              ? bucketRotate(r.value, { seedArtist: seedTrack.artist, seedTitle: seedTrack.title, taste: tasteOf })
+              : ([] as Track[]);
           return {
             slot: s,
-            pool:
-              r && r.status === "fulfilled"
-                ? bucketRotate(r.value, { seedArtist: seedTrack.artist, seedTitle: seedTrack.title, taste: tasteOf })
-                : ([] as Track[]),
+            pool: seedLang
+              ? rotated.filter((x) => {
+                  const l = langOf(x);
+                  return l === undefined || l === seedLang;
+                })
+              : rotated,
           };
         });
         const liveSlots = fetchedSlots.filter((x) => x.pool.length > 0);
@@ -1924,14 +2007,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // a lang:<X> chip is the USER's explicit choice — it overrides the seed's own
         // language for the block (that's not drift, that's a request)
         const chipLang = mode.startsWith("lang:") ? (mode.slice(5) as Lang) : undefined;
-        const langOf = langLockFor(seedTrack);
+        // the ACTIVE vibe gate: the playing song's lane (keywords, or the RDAMVM
+        // neighborhood vote), tightened by recent early skips — except when the
+        // party chip is lit (an explicit energy request the gate must not fight)
+        const gate = vibeGateFor(seedTrack, merged, { partyOverride: mode === "party" });
         const build = (src: Track[]) => {
-          // VARIETY PIPELINE (see queueVariety.ts + queueBlock.ts): HARD language
-          // barrier (other languages DROPPED — never filler) → artist cap (max 2
-          // per artist, seed artist 3) → artist-spaced random shuffle → drop songs
-          // heard on previous days → taste boost → block.
+          // VARIETY PIPELINE (see queueVariety.ts + queueBlock.ts + vibe.ts):
+          // HARD language barrier (other languages DROPPED — never filler) →
+          // clean-singles net (no mashups / lofi / remixes / jukeboxes / shorts)
+          // → artist cap (max 2 per artist, seed artist 3) → artist-spaced
+          // shuffle → drop songs heard on previous days → taste boost →
+          // VIBE gate (mismatched energy demoted or dropped; strictness 2 after
+          // rejected-lane early skips) → block.
           // Same seed, new day = a completely different queue; same day = same flow.
-          const candidates = relateBlock(seedTrack, src, langOf, chipLang).filter((t) => {
+          const candidates = relateBlock(seedTrack, src, langOf, chipLang, gate).filter((t) => {
             if (t.id === seedTrack.id || q.some((x) => x.id === t.id)) return false;
             const tb = baseTitle(t.title);
             return !haveBases.has(tb);
@@ -2008,7 +2097,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     })();
     radioInFlightRef.current = run;
     return run;
-  }, []);
+  }, [vibeGateFor]);
 
   // prefetch: start loading radio when the user is ~2 tracks from the end (YTM-style prefill).
   // current?.id is a dependency too: when loadAndPlay swaps a mock catalog id for the real
@@ -2039,6 +2128,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           const kind = pos < 30 ? "skipped" : "played";
           rememberHeard([left.id], kind); // a <30s skip may return (R7) — a >30s partial is a real listen
           pendingSkipKindRef.current.set(left.id, kind); // the pass-over effect must not overwrite it
+          // VIBE law: a radio row abandoned at <30s says its energy didn't fit —
+          // the next autoplay batch tightens the gate against that lane
+          if (kind === "skipped" && left.layer === "radio") noteEarlySkip(left);
         }
       }
       const q = queueRef.current;
@@ -2085,7 +2177,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       // nothing more to play — park on the last track (paused when auto-advanced)
       if (auto) setIsPlaying(false);
     },
-    [extendRadio]
+    [extendRadio, noteEarlySkip]
   );
   const advanceRef = useRef<(auto?: boolean) => void | Promise<void>>((_auto) => {});
   useEffect(() => {
@@ -3056,11 +3148,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           const kind = pos < 30 ? "skipped" : "played";
           rememberHeard([left.id], kind);
           pendingSkipKindRef.current.set(left.id, kind);
+          // VIBE law: a forward jump past a radio row at <30s is the same
+          // rejection signal as a Next-skip — tighten the next batch's gate
+          if (kind === "skipped" && left.layer === "radio") noteEarlySkip(left);
         }
       }
       setQueueIndex(idx);
     },
-    []
+    [noteEarlySkip]
   );
 
   // ── queue surgery (drag reorder / clear / undo / start radio) ───────────────
