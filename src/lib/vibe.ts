@@ -209,7 +209,10 @@ export function seedVibe(seed: VibeTrack | null | undefined, pool: VibeTrack[]):
 }
 
 /**
- * Vibe-order a candidate pool against the seed's signal.
+ * Vibe-SPLIT a candidate pool against the seed's signal — the {front, back}
+ * halves WITHOUT flattening, so the DNA gate (dna.ts) can re-judge the vibe
+ * front while the vibe back (energy mismatches) stays demoted behind
+ * everything.
  *
  *  - same-lane rows ride the front (their relative order is preserved);
  *  - unknown rows pass (no evidence of a mismatch — unknown never filters);
@@ -223,8 +226,8 @@ export function seedVibe(seed: VibeTrack | null | undefined, pool: VibeTrack[]):
  * queue must never run dry over a mood guess (top-ups and the language
  * barrier refill it upstream/downstream).
  */
-export function vibeFilter<T extends VibeTrack>(gate: VibeSignal | null, pool: T[], strictness: number = 1): T[] {
-  if (!gate || !Array.isArray(pool) || pool.length === 0) return pool;
+export function vibeSplit<T extends VibeTrack>(gate: VibeSignal | null, pool: T[], strictness: number = 1): { front: T[]; back: T[] } {
+  if (!gate || !Array.isArray(pool) || pool.length === 0) return { front: pool, back: [] };
   const run = (level: number): { front: T[]; back: T[] } => {
     const front: T[] = [];
     const back: T[] = [];
@@ -250,6 +253,12 @@ export function vibeFilter<T extends VibeTrack>(gate: VibeSignal | null, pool: T
   };
   let { front, back } = run(strictness);
   if (front.length === 0 && strictness >= 2) ({ front, back } = run(1)); // valve: keep mild mismatches rather than starve
-  if (front.length === 0 && back.length === 0) return pool; // valve: never return an empty block
+  if (front.length === 0 && back.length === 0) return { front: pool, back: [] }; // valve: never return an empty block
+  return { front, back };
+}
+
+/** Vibe-order a pool — the flat [matching-first …, demoted-last] form of vibeSplit. */
+export function vibeFilter<T extends VibeTrack>(gate: VibeSignal | null, pool: T[], strictness: number = 1): T[] {
+  const { front, back } = vibeSplit(gate, pool, strictness);
   return [...front, ...back];
 }

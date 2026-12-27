@@ -8,6 +8,7 @@ import { recordPlay, topArtists } from "./history";
 import { detectTrackLang, inferLiveLang, trackLangOf } from "./langs";
 import { rememberHeard, filterFresh, isStaleSession, bucketRotate } from "./queueVariety";
 import { seedVibe, vibeOf, type VibeSignal } from "./vibe";
+import { dnaOf, seedDna, type DnaSignal } from "./dna";
 import { familiarSet } from "./taste";
 import { writeEvent, fold, writeAlias, aliasKey, type TasteEvent, type TasteEventKind } from "./tasteEngine/store";
 import { tasteWeights, combine } from "./tasteEngine/score";
@@ -630,6 +631,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
    *  current seed's lane; the user rejecting the session's own lane just
    *  means they're done with that lane, not that the gate should strangle it). */
   const vibeSkipsRef = useRef<Array<{ id: string; lane: string | null; at: number }>>([]);
+  /** The parallel LAYER 2 memory: the same early skips, keyed by their GENRE
+   *  + ERA verdict (dna.ts). Kept separate from vibeSkipsRef so each gate's
+   *  stale-signal rules stay independent — a genre-only skip must not be
+   *  wiped by the energy gate's bookkeeping (and vice versa). */
+  const dnaSkipsRef = useRef<Array<{ id: string; genre: string | null; era: string | null; at: number }>>([]);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -1777,15 +1783,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     void runRadioSpliceRef.current(req.seed, req.uid, req.epoch);
   }, []);
 
-  /** A radio row abandoned at <30s — remember its lane so the next autoplay
-   *  batch can tighten the vibe gate against it (the skip says the energy
-   *  drifted). Only the most recent signals matter, so the memory is capped. */
+  /** A radio row abandoned at <30s — remember its energy lane (vibeSkipsRef)
+   *  AND its DNA verdict (dnaSkipsRef, genre + era) so the next autoplay batch
+   *  can tighten BOTH gates against it (the skip says the energy and/or the
+   *  musical DNA drifted). Only the most recent signals matter, so both
+   *  memories are capped. */
   const noteEarlySkip = useCallback((t: Track) => {
     try {
+      const now = Date.now();
       const lane = vibeOf(t)?.lane ?? null;
-      const arr = vibeSkipsRef.current.filter((e) => Date.now() - e.at < VIBE_TIGHTEN_MS && e.id !== t.id);
-      arr.push({ id: t.id, lane, at: Date.now() });
+      const sig = dnaOf(t); // LAYER 2: a skip also testifies about genre and era
+      const arr = vibeSkipsRef.current.filter((e) => now - e.at < VIBE_TIGHTEN_MS && e.id !== t.id);
+      arr.push({ id: t.id, lane, at: now });
       vibeSkipsRef.current = arr.slice(-6);
+      const darr = dnaSkipsRef.current.filter((e) => now - e.at < VIBE_TIGHTEN_MS && e.id !== t.id);
+      darr.push({ id: t.id, genre: sig?.genre ?? null, era: sig?.era ?? null, at: now });
+      dnaSkipsRef.current = darr.slice(-6);
     } catch {
       /* the tightener must never disturb playback */
     }
@@ -1820,6 +1833,37 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   /**
+   * The seed's ACTIVE DNA gate for an autoplay build (dna.ts — LAYER 2 of the
+   * 3-Layer Lock): the seed's own genre/era (title/album/artist keywords, year),
+   * falling back to the RDAMVM neighborhood vote when the seed itself carries
+   * no genre words. Recent early radio skips whose GENRE or ERA clashed with
+   * the session tighten the gate (strictness 2 — mild mismatches dropped
+   * outright); skips inside the session's own genre/era are stale signals and
+   * are dropped. Deliberately NOT disabled by the party chip: a chip requests
+   * an ENERGY, not a genre — a folk/teenmaar banger keeps folk/mass company
+   * even with the party light on.
+   */
+  const dnaGateFor = useCallback((seed: Track, pool: Track[]): DnaSignal | null => {
+    try {
+      const gate = seedDna(seed, pool);
+      if (!gate) return null; // no DNA to defend — the gate stays out of the way
+      const now = Date.now();
+      const recent = dnaSkipsRef.current.filter((e) => now - e.at < VIBE_TIGHTEN_MS && e.id !== seed.id);
+      if (recent.length === 0) return gate;
+      const rejectedDna = recent.some(
+        (e) => (e.genre !== null && gate.genre !== null && e.genre !== gate.genre) || (!!gate.era && e.era !== null && e.era !== gate.era)
+      );
+      if (!rejectedDna) {
+        dnaSkipsRef.current = []; // they are skipping the session's own DNA — stale signals, drop them
+        return gate;
+      }
+      return { ...gate, genreStrength: Math.max(gate.genreStrength, 0.85), strictness: 2 };
+    } catch {
+      return null; // the gate must never disturb playback
+    }
+  }, []);
+
+  /**
    * 1.5 — the startRadio splice fetch, shared by the direct tap and the deferred
    * pending request. Splices a seed-matched radio block right after the requested
    * row (falling back to right after the current track if the row vanished). The
@@ -1841,18 +1885,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // fusion keeps the front of the block matched to the seed and listener.
         const rotated = bucketRotate(tracks, { seedArtist: t.artist, seedTitle: t.title, taste: bucketTasteOf() });
         const exclude = new Set(queueRef.current.map((x) => x.id));
-        // the tapped song's own energy locks the block (vibe.ts): "Start radio"
-        // on a melody keeps the block melody, on a banger keeps it bangers —
-        // and recent early skips tighten the gate against rejected lanes
+        // the tapped song's own 3-Layer Lock anchors the block: LAYER 1 below
+        // (the hard language barrier this path used to skip — menu-started
+        // radios were the #1 source of other-language songs), LAYER 2 the
+        // genre/era DNA gate (dna.ts), LAYER 3 the energy gate (vibe.ts) —
+        // "Start radio" on a 90s melody keeps the block 90s melodies, on a
+        // folk/teenmaar banger keeps it folk/mass — and recent early skips
+        // tighten both gates against rejected lanes
         const gate = vibeGateFor(t, rotated);
+        const dna = dnaGateFor(t, rotated);
         // same variety pipeline as the autoplay blocks — INCLUDING the hard
-        // language barrier (this path used to skip it: menu-started radios
-        // were the #1 source of other-language songs in the queue)
+        // language barrier
         const add = familiarBoost(
             filterFresh(
               balancedShuffle(
                 capArtists(
-                  relateBlock(t, rotated, langLockFor(t), undefined, gate).filter((x) => !exclude.has(x.id) && x.id !== t.id),
+                  relateBlock(t, rotated, langLockFor(t), undefined, gate, dna).filter((x) => !exclude.has(x.id) && x.id !== t.id),
                   t.artist
                 )
               )
@@ -1882,7 +1930,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     })();
     radioInFlightRef.current = run;
     await run;
-  }, [runPendingRadioStart, vibeGateFor]);
+  }, [runPendingRadioStart, vibeGateFor, dnaGateFor]);
   useEffect(() => {
     runRadioSpliceRef.current = runRadioSplice;
   }, [runRadioSplice]);
@@ -1935,7 +1983,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // contribution — autoplay never depends on one fetch — and the current
         // seed keeps its meta so the Mix-gate search fallback still answers.
         // A cold profile (no weights) yields exactly one slot: today's shape.
-        const slots = buildSeedPool(seedTrack, tasteWeights(), { maxSeeds: 4 });
+        // THE 3-LAYER ANCHOR — the seed pool obeys the song being heard:
+        // LAYER 1 hard language lock (affinity seeds from the listener's OTHER
+        // languages are never drawn — their profile may hold several, the
+        // session does not), plus the seed's own DNA/energy lanes (text
+        // evidence only at this point — unknown never filters) so a mass-history
+        // seed can't anchor a melody session and a folk banger can't pull a
+        // ghazal. The full gates (RDAMVM vote + skip tightening) run on the
+        // fetched pools below, where relateBlock stays the final authority.
+        const langOf = langLockFor(seedTrack);
+        const seedLang = langOf(seedTrack);
+        const slots = buildSeedPool(seedTrack, tasteWeights(), {
+          maxSeeds: 4,
+          gate: { lang: seedLang, dna: dnaOf(seedTrack), vibe: vibeOf(seedTrack) },
+        });
         const fetchSlots = slots.slice(0, 3); // weight order: current first, affinities by weight
         const metaFor = (s: SeedSlot): { title?: string; artist?: string } | undefined => {
           if (s.kind === "current") return { title: seedTrack.title, artist: seedTrack.artist };
@@ -1962,8 +2023,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // to the seed's language BEFORE the quota merge; undetected rows still
         // pass (relateBlock stays the final authority), and slots that come up
         // empty leave the weight pool so their quota redistributes in-language.
-        const langOf = langLockFor(seedTrack);
-        const seedLang = langOf(seedTrack);
         const fetchedSlots = fetchSlots.map((s, i) => {
           const r = settledPools[i];
           const rotated =
@@ -2007,20 +2066,25 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // a lang:<X> chip is the USER's explicit choice — it overrides the seed's own
         // language for the block (that's not drift, that's a request)
         const chipLang = mode.startsWith("lang:") ? (mode.slice(5) as Lang) : undefined;
-        // the ACTIVE vibe gate: the playing song's lane (keywords, or the RDAMVM
-        // neighborhood vote), tightened by recent early skips — except when the
-        // party chip is lit (an explicit energy request the gate must not fight)
+        // the ACTIVE vibe gate (LAYER 3): the playing song's energy lane
+        // (keywords, or the RDAMVM neighborhood vote), tightened by recent
+        // early skips — except when the party chip is lit (an explicit energy
+        // request the gate must not fight). LAYER 2 rides beside it: the DNA
+        // gate (genre/era) stays live even under the party chip — a chip
+        // requests energy, not genre.
         const gate = vibeGateFor(seedTrack, merged, { partyOverride: mode === "party" });
+        const dna = dnaGateFor(seedTrack, merged);
         const build = (src: Track[]) => {
-          // VARIETY PIPELINE (see queueVariety.ts + queueBlock.ts + vibe.ts):
+          // VARIETY PIPELINE (see queueVariety.ts + queueBlock.ts + vibe.ts + dna.ts):
           // HARD language barrier (other languages DROPPED — never filler) →
           // clean-singles net (no mashups / lofi / remixes / jukeboxes / shorts)
           // → artist cap (max 2 per artist, seed artist 3) → artist-spaced
           // shuffle → drop songs heard on previous days → taste boost →
           // VIBE gate (mismatched energy demoted or dropped; strictness 2 after
-          // rejected-lane early skips) → block.
+          // rejected-lane early skips) → DNA gate (genre/era — LAYER 2 of the
+          // 3-Layer Lock, judged within the vibe-front) → block.
           // Same seed, new day = a completely different queue; same day = same flow.
-          const candidates = relateBlock(seedTrack, src, langOf, chipLang, gate).filter((t) => {
+          const candidates = relateBlock(seedTrack, src, langOf, chipLang, gate, dna).filter((t) => {
             if (t.id === seedTrack.id || q.some((x) => x.id === t.id)) return false;
             const tb = baseTitle(t.title);
             return !haveBases.has(tb);
@@ -2097,7 +2161,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     })();
     radioInFlightRef.current = run;
     return run;
-  }, [vibeGateFor]);
+  }, [vibeGateFor, dnaGateFor]);
 
   // prefetch: start loading radio when the user is ~2 tracks from the end (YTM-style prefill).
   // current?.id is a dependency too: when loadAndPlay swaps a mock catalog id for the real
