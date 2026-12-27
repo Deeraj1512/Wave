@@ -1,15 +1,19 @@
 /**
- * Radio-block builder — the LANGUAGE + ENERGY rules of the queue, as pure
- * functions (no React, no player state) so they're unit-testable.
+ * Radio-block builder — the 3-LAYER LOCK of the queue (Language → Genre/Era
+ * → Vibe), as pure functions (no React, no player state) so they're
+ * unit-testable.
  *
- * Three laws the user set for every queue:
+ * The laws the user set for every queue:
  *
- * 1. LANGUAGE BARRIER — hard. A radio block lives ENTIRELY in the played
- *    song's language (or the language chip the user explicitly tapped).
- *    Tracks detected in any other language are DROPPED, never kept as
- *    filler "when the pool is thin" — the old drift-as-filler rule is gone.
- *    The same song in another language ("Massa Massa (Hindi)" behind a
- *    "(Telugu)" seed) is drift, not variety, and is dropped too.
+ * 1. LANGUAGE BARRIER — hard (LAYER 1). A radio block lives ENTIRELY in the
+ *    played song's language (or the language chip the user explicitly
+ *    tapped). Tracks detected in any other language are DROPPED, never kept
+ *    as filler "when the pool is thin" — the old drift-as-filler rule is
+ *    gone. The same song in another language ("Massa Massa (Hindi)" behind a
+ *    "(Telugu)" seed) is drift, not variety, and is dropped too. Dubbed
+ *    versions are rejected outright — a "(Dubbed)" / "Dubbed Version" row is
+ *    by definition another language's take on the song, even when the dub's
+ *    own language isn't detectable from the text.
  *    Tracks whose language can't be detected stay: detection is best-effort
  *    (romanized titles carry no markers), and the Mix pool is seeded by the
  *    song itself, so undetectable rows are overwhelmingly in-language.
@@ -21,19 +25,31 @@
  *    the HEAD of a title just like compilations do (feedGuard.ts), so the
  *    queue reads the whole title the same strict way.
  *
- * 3. VIBE MATCH — the block leads with the seed's own world: songs from the
- *    same movie/album (same soundtrack = same vibe), then the seed's
- *    artist/composer, then the related Mix — and when the caller hands a
- *    vibe gate (vibe.ts), mismatched energies are pushed to the back or
- *    dropped: a melody session never takes a mass beat mid-flow, a party
- *    session never dies under a sad ballad. Nothing from the listener's
- *    history is injected — the queue follows the SONG, not the charts
- *    (the familiar-artist front-loading was removed; Familiar leaning exists
- *    only in the queue's explicit Familiar chip, which the user picks).
+ * 3. GENRE & ERA MATCH (LAYER 2, dna.ts) — when the caller hands a DNA gate,
+ *    the block stays in the playing song's musical DNA: a folk/teenmaar
+ *    session never jumps to hip-hop or club EDM, a 90s classical-leaning
+ *    melody never jumps to modern synth-pop. Clashing genres/eras are
+ *    demoted to the back or dropped (hard clashes when the seed's lane is
+ *    firm, everything at skip-tightened strictness).
+ *
+ * 4. VIBE MATCH (LAYER 3, vibe.ts) — when the caller hands a vibe gate,
+ *    mismatched energies are pushed to the back or dropped: a melody session
+ *    never takes a mass beat mid-flow, a party session never dies under a
+ *    sad ballad. Nothing from the listener's history is injected — the queue
+ *    follows the SONG, not the charts (the familiar-artist front-loading was
+ *    removed; Familiar leaning exists only in the queue's explicit Familiar
+ *    chip, which the user picks).
+ *
+ * Composition: the block leads with the seed's own world (same movie/album,
+ * then the seed's artist/composer), then the VIBE gate splits energy
+ * mismatches off the back, and the DNA gate re-judges only the vibe-front —
+ * so a row demoted by the energy law never sneaks ahead of a row the DNA law
+ * accepted, and DNA-demoted rows still sit ahead of vibe-demoted ones.
  */
 
 import type { Lang, Track } from "./types";
-import { vibeFilter, type VibeSignal } from "./vibe";
+import { vibeSplit, type VibeSignal } from "./vibe";
+import { dnaFilter, type DnaSignal } from "./dna";
 
 /** "(Telugu)", "(From "Aashiqui 2")", "– Hindi", version suffixes — noise hiding that two titles are the same song. */
 export const TITLE_NOISE_RE =
@@ -104,38 +120,48 @@ export function isCleanSingle(t: { title?: string; duration?: number }): boolean
   return true;
 }
 
+/** A dub is never the clean original: "(Dubbed)", "Dubbed Version", "… Dub".
+ *  Rows whose title NAMES another language are already caught by the language
+ *  ladder ("(Tamil Version)" detects as Tamil); this net catches the dubs
+ *  whose own language the text never names. */
+const DUBBED_RE = /\bdubbed\b/i;
+
 /**
- * Language-detect + vibe-order a raw radio pool into one block.
+ * Language-detect + DNA/vibe-order a raw radio pool into one block — the
+ * 3-Layer Lock applied in order.
  *
  * `forcedLang` is the user's EXPLICIT language chip (lang:<X>) — when set it
  * overrides the seed's own language (the user asked for that queue, so it is
- * not drift). Without it the block locks to the played song's language.
- * `vibe` is the seed's ACTIVE vibe gate (vibe.ts) — when present, mismatched
- * energies are demoted to the back or dropped (strictness rides the gate).
+ * not drift). Without it the block locks to the played song's language
+ * (LAYER 1). `dna` is the seed's ACTIVE genre/era gate (dna.ts, LAYER 2) and
+ * `vibe` the seed's ACTIVE energy gate (vibe.ts, LAYER 3) — mismatched
+ * rows are demoted to the back or dropped (strictness rides each gate).
  */
 export function relateBlock(
   seed: Track,
   pool: Track[],
   langOf: (t: Track) => Lang | undefined,
   forcedLang?: Lang,
-  vibe?: VibeSignal | null
+  vibe?: VibeSignal | null,
+  dna?: DnaSignal | null
 ): Track[] {
   const lang = forcedLang ?? langOf(seed);
   // the CLEAN SINGLES net runs before everything — a re-edit never earns a
   // front row by sharing the seed's album or artist
   const clean = pool.filter(isCleanSingle);
-  if (!lang) return vibeApply(promoteSeedArtist(seed, clean), vibe);
+  if (!lang) return gatesApply(promoteSeedArtist(seed, clean.filter((t) => !DUBBED_RE.test(t.title))), vibe, dna);
   const seedBase = baseTitle(seed.title);
   const isVariant = (t: Track) => baseTitle(t.title) === seedBase;
 
   // the barrier: only in-language + undetectable survive; everything else is dropped
   const keep = clean.filter((t) => {
+    if (DUBBED_RE.test(t.title)) return false; // a dub is never the original — dropped outright
     const l = langOf(t);
     if (l !== undefined && l !== lang) return false; // another language — dropped, hard
     return !isVariant(t); // same song in another language — drift, dropped
   });
 
-  // vibe order: the seed's own movie/album mates first (same soundtrack), then
+  // order: the seed's own movie/album mates first (same soundtrack), then
   // the seed's artist/composer lead, then the rest of the in-language pool
   const seedAlbum = albumOf(seed);
   const mates: Track[] = [];
@@ -145,15 +171,23 @@ export function relateBlock(
     if (isMate && mates.length < 4) mates.push(t);
     else rest.push(t);
   }
-  // the vibe gate runs LAST so a mismatched seed-artist track stays demoted
+  // the gates run LAST so a mismatched seed-artist track stays demoted
   // (a film composer's catalog spans every energy — the credit alone must not
   // resurrect a row the energy law pushed out)
-  return vibeApply([...mates, ...promoteSeedArtist(seed, rest)], vibe);
+  return gatesApply([...mates, ...promoteSeedArtist(seed, rest)], vibe, dna);
 }
 
-/** The vibe gate is optional — without it the block keeps its legacy order. */
-function vibeApply(pool: Track[], vibe?: VibeSignal | null): Track[] {
-  return vibe ? vibeFilter(vibe, pool, vibe.strictness ?? 1) : pool;
+/**
+ * LAYER 2 + LAYER 3 composition. The vibe gate splits the pool into
+ * {front, back}; the DNA gate then re-judges ONLY the vibe-front and its own
+ * back rows slot in ahead of the vibe back. Result order: rows matching
+ * both gates → DNA-demoted rows → energy-demoted rows. Each gate is
+ * optional — without it the block keeps its legacy order.
+ */
+function gatesApply(pool: Track[], vibe?: VibeSignal | null, dna?: DnaSignal | null): Track[] {
+  if (!vibe) return dna ? dnaFilter(dna, pool, dna.strictness ?? 1) : pool;
+  const { front, back } = vibeSplit(vibe, pool, vibe.strictness ?? 1);
+  return [...(dna ? dnaFilter(dna, front, dna.strictness ?? 1) : front), ...back];
 }
 
 /**
