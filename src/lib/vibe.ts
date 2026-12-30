@@ -34,6 +34,8 @@
  * language barrier's top-ups).
  */
 
+import { artistStyleOf } from "./musicKb";
+
 /** The vibe lanes of the queue. */
 export type Vibe = "melody" | "mass" | "sad" | "chill";
 
@@ -125,10 +127,10 @@ function strengthOf(score: number, strongHits: number): number {
 
 export interface VibeSignal {
   lane: Vibe;
-  /** 0.45 … 1 — how firmly the track sits in `lane`; gates how hard mismatches are dropped. */
+  /** 0.45 … 1 — how firmly the track sits in `lane`. */
   strength: number;
-  /** 1 = normal (mild mismatches demoted, hard mismatches dropped only when
-   *  the lane is firm); 2 = skip-tightened (mild mismatches dropped outright). */
+  /** 1 = normal (mild mismatches demoted, hard mismatches always dropped);
+   *  2 = skip-tightened (mild mismatches dropped outright). */
   strictness?: number;
 }
 
@@ -148,13 +150,10 @@ export function vibeOf(t: VibeTrack | null | undefined): VibeSignal | null {
   let bestStrong = 0;
   let tie = false;
   for (const lane of Object.keys(STRONG) as Vibe[]) {
-    let strongTitle = hits(title, STRONG_RE[lane]);
+    const strongTitle = hits(title, STRONG_RE[lane]);
     const strong = strongTitle * 2 + hits(album, STRONG_RE[lane]) + hits(artist, STRONG_RE[lane]);
     const soft = hits(title, SOFT_RE[lane]) + hits(album, SOFT_RE[lane]) * 0.5 + hits(artist, SOFT_RE[lane]) * 0.3;
-    let score = strong + soft;
-    // the knowledge-base lane joins as soft evidence; a text hit in the same
-    // lane confirms it (the KB alone is a 0.5 prior, never a hard verdict)
-    if (kbVibe && kbVibe.lane === lane) score += 0.5;
+    const score = strong + soft;
     if (score <= 0) continue;
     if (score > bestScore) {
       bestScore = score;
@@ -165,11 +164,16 @@ export function vibeOf(t: VibeTrack | null | undefined): VibeSignal | null {
       tie = true;
     }
   }
-  if (!best && kbVibe) return kbVibe; // no text evidence at all — the KB prior answers
-  if (!best || tie) return null;
-  const strength = strengthOf(bestScore, bestStrong);
-  if (strength <= 0) return null;
-  return { lane: best, strength };
+  if (tie) return null; // a real tie on the words proves nothing — the KB never breaks it
+  if (best) {
+    // text evidence always wins over the KB; a lane whose words score too
+    // thin for a strength answers null (the KB never overrides real words)
+    const strength = strengthOf(bestScore, bestStrong);
+    return strength > 0 ? { lane: best, strength } : null;
+  }
+  // KB-only track ("Butta Bomma" by Devi Sri Prasad): the knowledge-base
+  // prior answers at its soft strength 0.5
+  return kbVibe;
 }
 
 /**
@@ -244,16 +248,14 @@ export function seedVibe(seed: VibeTrack | null | undefined, pool: VibeTrack[]):
  *  - unknown rows pass (no evidence of a mismatch — unknown never filters);
  *  - mild mismatches (melody↔sad↔chill) are demoted to the back; at
  *    strictness 2 (skip-tightened) they are dropped;
- *  - hard mismatches (mass ↔ soft) are dropped when the seed's lane is firm
- *    (strength ≥ 0.8) and demoted at soft strength; at strictness 2 always dropped.
+ *  - hard mismatches (mass ↔ soft) are DROPPED outright at any strength —
+ *    an energy flip is never a demotion candidate.
  *
  * Starve valves: if strictness 2 would empty the block it downgrades to 1,
  * and if even that leaves nothing the pool passes through unfiltered — the
  * queue must never run dry over a mood guess (top-ups and the language
  * barrier refill it upstream/downstream).
  */
-import { artistStyleOf } from "./musicKb";
-
 export function vibeSplit<T extends VibeTrack>(gate: VibeSignal | null, pool: T[], strictness: number = 1): { front: T[]; back: T[] } {
   if (!gate || !Array.isArray(pool) || pool.length === 0) return { front: pool, back: [] };
   const run = (level: number): { front: T[]; back: T[] } => {
@@ -272,9 +274,8 @@ export function vibeSplit<T extends VibeTrack>(gate: VibeSignal | null, pool: T[
         if (level >= 2) continue; // tightened: drop the drift
         back.push(t);
       } else {
-        const hard = gate.strength >= 0.8 || level >= 2;
-        if (hard) continue;
-        back.push(t);
+        // HARD energy flip (mass ↔ soft) — always DROPPED, never demoted
+        continue;
       }
     }
     return { front, back };
