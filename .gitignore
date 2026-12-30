@@ -59,3 +59,4 @@ server.log
 /.zscripts/
 # APK build workspace (local Android SDK, isolated export builds)
 /apkwork/
+.env
