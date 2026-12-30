@@ -42,6 +42,8 @@
  * language barrier's top-ups and vibe.ts's valves).
  */
 
+import { artistStyleOf, movieMetaOf } from "./musicKb";
+
 /** The genre lanes of the queue's musical DNA. */
 export type Genre = "film" | "folk" | "indie" | "classical" | "hiphop" | "club" | "ghazal";
 
@@ -181,6 +183,13 @@ export function dnaOf(t: DnaTrack | null | undefined): DnaSignal | null {
   const title = (t.title ?? "").toLowerCase();
   const album = (t.album ?? "").toLowerCase();
   const artist = (t.artist ?? "").toLowerCase();
+  // knowledge-base evidence: the composer's style + the movie/album facts
+  // (year → era; whole-soundtrack genre). The KB alone lands at SOFT strength
+  // — a prior about the soundtrack/artist, weaker than the song's own words.
+  const style = artistStyleOf(t.artist ?? undefined);
+  const meta = movieMetaOf(t.album);
+  const kbGenre = meta?.genre ?? style?.genre ?? null;
+  const kbEra: Era | null = (meta?.year ? (meta.year <= 2009 ? "retro" : "modern") : style?.era) ?? null;
   // title evidence outweighs the album credit, which outweighs the artist credit
   let best: Genre | null = null;
   let bestScore = 0;
@@ -188,8 +197,9 @@ export function dnaOf(t: DnaTrack | null | undefined): DnaSignal | null {
   let tie = false;
   for (const lane of Object.keys(STRONG) as Genre[]) {
     const strongTitle = hits(title, STRONG_RE[lane]);
-    const strong = strongTitle * 2 + hits(album, STRONG_RE[lane]) + hits(artist, STRONG_RE[lane]);
-    const soft = hits(title, SOFT_RE[lane]) + hits(album, SOFT_RE[lane]) * 0.5 + hits(artist, SOFT_RE[lane]) * 0.3;
+    let strong = strongTitle * 2 + hits(album, STRONG_RE[lane]) + hits(artist, STRONG_RE[lane]);
+    let soft = hits(title, SOFT_RE[lane]) + hits(album, SOFT_RE[lane]) * 0.5 + hits(artist, SOFT_RE[lane]) * 0.3;
+    if (kbGenre === lane) strong += 0.5; // the KB prior joins as soft evidence
     const score = strong + soft;
     if (score <= 0) continue;
     if (score > bestScore) {
@@ -209,6 +219,10 @@ export function dnaOf(t: DnaTrack | null | undefined): DnaSignal | null {
       genre = best;
       genreStrength = s;
     }
+  }
+  if (!genre && kbGenre) {
+    genre = kbGenre;
+    genreStrength = 0.5;
   }
 
   // the era axis: keyword evidence first, then the year field as data
@@ -245,6 +259,10 @@ export function dnaOf(t: DnaTrack | null | undefined): DnaSignal | null {
       era = y.era;
       eraStrength = y.strength;
     }
+  }
+  if (!era && kbEra) {
+    era = kbEra;
+    eraStrength = 0.5; // the KB's movie-year/composer-era prior, soft like the rest
   }
   if (!genre && !era) return null;
   return { genre, genreStrength, era, eraStrength };

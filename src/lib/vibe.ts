@@ -1,6 +1,6 @@
 /**
  * Vibe engine — the ENERGY + MOOD law of the autoplay queue, as pure functions
- * (no React, no player state, no imports) so it composes with queueBlock.ts.
+ * (no React, no player state) so it composes with queueBlock.ts.
  *
  * The user's rule: the queue follows the lane of the song being HEARD. A
  * melody session must not be ambushed by a mass beat; a mass/party session
@@ -139,6 +139,7 @@ export interface VibeSignal {
 export function vibeOf(t: VibeTrack | null | undefined): VibeSignal | null {
   if (!t) return null;
   const title = (t.title ?? "").toLowerCase();
+  const kbVibe = kbVibeOf(t);
   const album = (t.album ?? "").toLowerCase();
   const artist = (t.artist ?? "").toLowerCase();
   // title evidence outweighs the album credit, which outweighs the artist credit
@@ -147,10 +148,13 @@ export function vibeOf(t: VibeTrack | null | undefined): VibeSignal | null {
   let bestStrong = 0;
   let tie = false;
   for (const lane of Object.keys(STRONG) as Vibe[]) {
-    const strongTitle = hits(title, STRONG_RE[lane]);
+    let strongTitle = hits(title, STRONG_RE[lane]);
     const strong = strongTitle * 2 + hits(album, STRONG_RE[lane]) + hits(artist, STRONG_RE[lane]);
     const soft = hits(title, SOFT_RE[lane]) + hits(album, SOFT_RE[lane]) * 0.5 + hits(artist, SOFT_RE[lane]) * 0.3;
-    const score = strong + soft;
+    let score = strong + soft;
+    // the knowledge-base lane joins as soft evidence; a text hit in the same
+    // lane confirms it (the KB alone is a 0.5 prior, never a hard verdict)
+    if (kbVibe && kbVibe.lane === lane) score += 0.5;
     if (score <= 0) continue;
     if (score > bestScore) {
       bestScore = score;
@@ -161,10 +165,29 @@ export function vibeOf(t: VibeTrack | null | undefined): VibeSignal | null {
       tie = true;
     }
   }
+  if (!best && kbVibe) return kbVibe; // no text evidence at all — the KB prior answers
   if (!best || tie) return null;
   const strength = strengthOf(bestScore, bestStrong);
   if (strength <= 0) return null;
   return { lane: best, strength };
+}
+
+/**
+ * Keyword-starved titles read the knowledge base: the movie/album credit's
+ * soundtrack character (a devotional or folk film's songs lean that lane)
+ * answers when the text itself found nothing — at the SOFT strength only
+ * (an album-level prior is weaker than the song's own words). Memoized per
+ * album key — classification runs per candidate per block build.
+ */
+const kbVibeMemo = new Map<string, VibeSignal | null>();
+function kbVibeOf(t: VibeTrack): VibeSignal | null {
+  const key = `${(t.album ?? "").toLowerCase().trim()}|${(t.artist ?? "").toLowerCase().trim()}`;
+  if (!key.replace(/\|/g, "")) return null;
+  if (kbVibeMemo.has(key)) return kbVibeMemo.get(key)!;
+  const style = artistStyleOf(t.artist); // the composer's known style (DSP → mass, Mickey J Meyer → melody)
+  const sig = style?.vibe ? ({ lane: style.vibe, strength: 0.5 } as VibeSignal) : null;
+  kbVibeMemo.set(key, sig);
+  return sig;
 }
 
 /** The conflict weight between a candidate's lane and the seed's lane. */
@@ -186,7 +209,10 @@ export function conflictOf(a: Vibe, b: Vibe): VibeConflict {
  */
 export function seedVibe(seed: VibeTrack | null | undefined, pool: VibeTrack[]): VibeSignal | null {
   const own = vibeOf(seed);
-  if (own) return own;
+  // the seed's lane is the session the listener is INSIDE — confident by
+  // definition, so hard energy clashes (mass ↔ soft) drop instead of waiting
+  // demoted at the back of the block to kill the vibe later anyway
+  if (own) return { ...own, strength: Math.max(own.strength, 0.8) };
   const votes = new Map<Vibe, number>();
   let classified = 0;
   for (const t of pool) {
@@ -226,6 +252,8 @@ export function seedVibe(seed: VibeTrack | null | undefined, pool: VibeTrack[]):
  * queue must never run dry over a mood guess (top-ups and the language
  * barrier refill it upstream/downstream).
  */
+import { artistStyleOf } from "./musicKb";
+
 export function vibeSplit<T extends VibeTrack>(gate: VibeSignal | null, pool: T[], strictness: number = 1): { front: T[]; back: T[] } {
   if (!gate || !Array.isArray(pool) || pool.length === 0) return { front: pool, back: [] };
   const run = (level: number): { front: T[]; back: T[] } => {

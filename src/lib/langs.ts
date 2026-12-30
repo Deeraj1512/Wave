@@ -19,6 +19,7 @@
  */
 import type { Lang } from "./types";
 import { catalogNow } from "./catalog";
+import { movieMetaOf } from "./musicKb";
 
 /** Unicode script ranges → language (only scripts our Lang union covers). */
 const SCRIPTS: Array<{ re: RegExp; lang: Lang }> = [
@@ -237,6 +238,11 @@ export function trackLangOf(
 
   const words = guessLangFromWords(`${t.title ?? ""} ${t.album ?? ""}`);
   if (words) return words;
+
+  // the static movie/album knowledge base — a soundtrack's industry is a fact
+  // ("Sita Ramam" is Telugu, "96" Tamil), tried before artist dominance
+  const kbMovie = movieMetaOf(t.album ?? undefined);
+  if (kbMovie?.lang) return kbMovie.lang;
 
   const profiles = (t.artist ?? "")
     .split(",")

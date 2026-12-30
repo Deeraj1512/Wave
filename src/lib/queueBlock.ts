@@ -124,7 +124,7 @@ export function isCleanSingle(t: { title?: string; duration?: number }): boolean
  *  Rows whose title NAMES another language are already caught by the language
  *  ladder ("(Tamil Version)" detects as Tamil); this net catches the dubs
  *  whose own language the text never names. */
-const DUBBED_RE = /\bdubbed\b/i;
+const DUBBED_RE = /\bdubbed\b|\bdub\s+version\b|\(dub\)/i;
 
 /**
  * Language-detect + DNA/vibe-order a raw radio pool into one block — the
