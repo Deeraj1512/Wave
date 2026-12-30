@@ -32,10 +32,9 @@
  *
  * Genre conflicts: the user's explicit clashes are HARD (folk ↔ hip-hop,
  * folk ↔ club, classical/ghazal ↔ hip-hop/club, folk ↔ classical/ghazal);
- * every other cross-genre pair is MILD (demoted, not dropped). An ERA
- * mismatch escalates: same-genre-wrong-era demotes hard, and a mild genre
- * clash plus an era clash becomes hard. Strictness 2 (skip-tightened) drops
- * mild mismatches outright.
+ * every other cross-genre pair is MILD (demoted, not dropped). An ERA clash
+ * (retro vs modern, both eras known) is HARD on its own. HARD clashes are
+ * DROPPED outright at any strength; strictness 2 drops mild mismatches too.
  *
  * Scoring is deliberately conservative — unknown = neutral, and neutral never
  * filters. A queue must never starve over a guess (the same contract as the
@@ -64,11 +63,11 @@ export interface DnaSignal {
    *  but must not drag a session modern). */
   genre: Genre | null;
   /** 0 when `genre` is null; otherwise 0.45 … 1 — how firmly the track sits
-   *  in `genre`; gates how hard mismatches are dropped. */
+   *  in `genre`. */
   genreStrength: number;
   era?: Era;
   eraStrength?: number;
-  /** 1 = normal (mild mismatches demoted, hard mismatches dropped only when the lane is firm);
+  /** 1 = normal (mild mismatches demoted, hard mismatches always dropped);
    *  2 = skip-tightened (mild mismatches dropped outright). */
   strictness?: number;
 }
@@ -300,22 +299,22 @@ export type DnaConflict = "none" | "mild" | "hard";
  * The conflict weight between a candidate's DNA and the seed's DNA (genre +
  * era).
  *
- * Genre hard → hard. A mild genre clash escalates to hard when the era also
- * mismatches (90s classical melody vs modern synth-pop — the user's example).
- * An era mismatch alone lands at mild: heavily demoted, dropped only when the
- * session is skip-tightened. When either side's GENRE is unknown (era-only
- * signals), only the era axis can conflict — an unknown genre never clashes.
+ * Genre hard → hard. An era clash (retro vs modern, BOTH eras known) is hard
+ * on its own — era-only seeds included. A mild genre clash stays mild. When
+ * either side's GENRE is unknown, only the era axis can conflict; an unknown
+ * genre never clashes and an unknown era never clashes.
  */
 export function dnaConflict(a: DnaSignal, b: DnaSignal): DnaConflict {
-  const eraClash = !!a.era && !!b.era && a.era !== b.era;
+  // retro vs modern with BOTH eras known — a confident clash on its own,
+  // hard at any strength (era-only gates included: genre null, strength 0)
+  if (!!a.era && !!b.era && a.era !== b.era) return "hard";
   if (a.genre && b.genre) {
     const g = genreConflictOf(a.genre, b.genre);
     if (g === "hard") return "hard";
-    if (g === "mild" && eraClash) return "hard";
-    if (g === "mild" || eraClash) return "mild";
+    if (g === "mild") return "mild";
     return "none";
   }
-  return eraClash ? "mild" : "none";
+  return "none";
 }
 
 /**
@@ -354,11 +353,10 @@ export function seedDna(seed: DnaTrack | null | undefined, pool: DnaTrack[]): Dn
  *
  *  - same-genre rows (era too, when known) ride the front (relative order preserved);
  *  - unknown rows pass (no evidence of a mismatch — unknown never filters);
- *  - mild mismatches (cross-genre neighbors, era-only drift) are demoted to
- *    the back; at strictness 2 (skip-tightened) they are dropped;
- *  - hard mismatches (the user's genre clashes, or mild-genre + era clash)
- *    are dropped when the seed's genre lane is firm (strength ≥ 0.8) and
- *    demoted at soft strength; at strictness 2 always dropped.
+ *  - mild mismatches (cross-genre neighbors) are demoted to the back; at
+ *    strictness 2 (skip-tightened) they are dropped;
+ *  - hard mismatches (the user's genre clashes, or retro↔modern with both
+ *    eras known) are DROPPED outright at any strength.
  *
  * Starve valves: if strictness 2 would empty the block it downgrades to 1,
  * and if even that leaves nothing the pool passes through unfiltered — the
@@ -383,11 +381,10 @@ export function dnaSplit<T extends DnaTrack>(gate: DnaSignal | null, pool: T[], 
         if (level >= 2) continue; // tightened: drop the drift
         back.push(t);
       } else {
-        // a HARD conflict requires both genre lanes known, so the gate's own
-        // strength is a real number here
-        const hard = gate.genreStrength >= 0.8 || level >= 2;
-        if (hard) continue;
-        back.push(t);
+        // HARD clash (explicit genre pair, or retro↔modern with both eras
+        // known) — always DROPPED, never demoted. Era-only gates (genre null,
+        // genreStrength 0) land here too: the drop never consults strength.
+        continue;
       }
     }
     return { front, back };
