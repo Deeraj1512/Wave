@@ -1,3 +1,4 @@
+import { useState, useEffect } from "react";
 import { audioUrlFor, resolveNativeAudio, IS_NATIVE } from "./api";
 import { Track } from "./types";
 
@@ -5,7 +6,7 @@ const DB_NAME = "WaveDB";
 const DB_VERSION = 1;
 const STORE_NAME = "downloads";
 
-interface DownloadMeta {
+export interface DownloadMeta {
   id: string;
   title: string;
   artist: string;
@@ -297,6 +298,65 @@ export async function downloadTrack(track: Track): Promise<boolean> {
     progressListeners.forEach((listener) => listener(track.id, 0));
     return false;
   }
+}
+
+/** Hook for Library screen - returns all downloaded songs and total size */
+export function useDownloadsList(): { metas: DownloadMeta[]; totalSize: number } {
+  const [metas, setMetas] = useState<DownloadMeta[]>([]);
+  const [totalSize, setTotalSize] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+
+    const load = async () => {
+      const list = await listDownloads();
+      if (!active) return;
+      setMetas(list);
+      setTotalSize(list.reduce((sum, m) => sum + m.size, 0));
+    };
+
+    void load();
+
+    const unsubscribe = onDownloadProgress((_id, progress) => {
+      if (progress === 100) void load();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  return { metas, totalSize };
+}
+
+/** Hook for song menu - shows if a song is downloaded and its progress */
+export function useDownloadStatus(trackId: string): { downloaded: boolean; progress: number | null } {
+  const [downloaded, setDownloaded] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    void getDownloadMeta(trackId).then((meta) => {
+      if (active) setDownloaded(!!meta);
+    });
+
+    setProgress(getDownloadProgress(trackId) || null);
+
+    const unsubscribe = onDownloadProgress((id, p) => {
+      if (id !== trackId) return;
+      setProgress(p > 0 && p < 100 ? p : null);
+      if (p === 100) setDownloaded(true);
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [trackId]);
+
+  return { downloaded, progress };
 }
 
 export function getDownloadProgress(id: string): number {
