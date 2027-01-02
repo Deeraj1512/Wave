@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { audioUrlFor, resolveNativeAudio, IS_NATIVE } from "./api";
-import { Track } from "./types";
+import type { Lang, Track } from "./types";
 
 const DB_NAME = "WaveDB";
 const DB_VERSION = 1;
@@ -12,7 +12,11 @@ export interface DownloadMeta {
   artist: string;
   album: string;
   duration: number;
-  lang?: string;
+  lang?: Lang;
+  year: number;
+  plays: string;
+  colors: [string, string];
+  cover?: string;
   mime: string;
   size: number;
   at: number;
@@ -47,6 +51,10 @@ export async function saveDownload(track: Track, blob: Blob, mime: string): Prom
     album: track.album,
     duration: track.duration,
     lang: track.lang,
+    year: track.year,
+    plays: track.plays,
+    colors: track.colors,
+    cover: track.cover,
     mime,
     size: blob.size,
     at: Date.now(),
@@ -85,6 +93,28 @@ export async function getDownloadMeta(id: string): Promise<DownloadMeta | null> 
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = () => reject(req.error);
   });
+}
+
+export function metaToTrack(meta: DownloadMeta): Track {
+  return {
+    id: meta.id,
+    title: meta.title,
+    artist: meta.artist,
+    album: meta.album,
+    duration: meta.duration,
+    lang: meta.lang,
+    year: meta.year ?? 0,
+    plays: meta.plays ?? "",
+    colors: meta.colors ?? ["#2f5d50", "#12211d"],
+    cover: meta.cover,
+  };
+}
+
+export function fmtSize(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(0)} KB`;
+  return `${bytes} B`;
 }
 
 export async function removeDownload(id: string): Promise<void> {
