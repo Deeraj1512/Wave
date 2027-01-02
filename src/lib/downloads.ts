@@ -317,37 +317,61 @@ async function nativeChunkedDownload(
   url: string,
   id: string
 ): Promise<{ blob: Blob; mime: string }> {
-  // Probe bytes=0-0: a 206 with Content-Range gives the exact total; a 200
-  // means Range was stripped and the body already IS the whole song; a 206
-  // without a usable total still says "ranged works" — chunk open-ended.
+  // Probe bytes=0-0.
+  // Capacitor Android does NOT truncate Range responses (Issue #8371).
+  // So the probe body may contain the ENTIRE file, while the header
+  // still says "bytes 0-0/total". We must trust the BODY, not the header.
   const probe = await nativeRangeGet(url, 0, 0, NATIVE_PROBE_TIMEOUT_MS);
   const mime = (headerOf(probe, "content-type") || "audio/webm").split(";")[0].trim();
   const status = probe.status;
   const cr = headerOf(probe, "content-range") ?? "";
-  const total = Number(cr.split("/")[1]);
+  const headerTotal = Number(cr.split("/")[1]);
+  const knowTotal = Number.isFinite(headerTotal) && headerTotal > 0;
+
+  // Read the probe body ONCE. This is the only body read for the 200 case
+  // and for the "probe already contains everything" case.
+  const probeBuf = await probe.arrayBuffer();
 
   if (status === 200) {
-    // Range ignored → this response body is the entire file, already fetched
-    // (the 60s probe timeout bounds it; the caller's retry covers a flaky
-    // network dying mid-body).
-    const buf = await probe.arrayBuffer();
-    if (buf.byteLength === 0) throw new Error("empty body");
-    return { blob: new Blob([buf], { type: mime }), mime };
+    // Range was completely ignored — the body IS the whole file.
+    if (probeBuf.byteLength === 0) throw new Error("empty body");
+    return { blob: new Blob([probeBuf], { type: mime }), mime };
   }
 
-  const knowTotal = Number.isFinite(total) && total > 0;
-  const startedAt = Date.now();
+  // 206 from Capacitor: the body may be much larger than the requested
+  // 1 byte. If the body is already (almost) the full file, we are done.
+  // "Almost" because some servers send total-1 bytes for bytes=0-0.
+  if (knowTotal && probeBuf.byteLength >= headerTotal * 0.9) {
+    return { blob: new Blob([probeBuf], { type: mime }), mime };
+  }
+
+  // Otherwise the probe body is a genuine small slice (good server).
+  // Start the chunk loop from the bytes we already have.
   const chunks: BlobPart[] = [];
   let received = 0;
-  for (let start = 0; ; start += NATIVE_CHUNK_BYTES) {
-    if (knowTotal && start >= total) break;
+
+  if (probeBuf.byteLength > 0) {
+    chunks.push(probeBuf);
+    received = probeBuf.byteLength;
+    setProgress(id, received, knowTotal ? headerTotal : received + NATIVE_CHUNK_BYTES);
+  }
+
+  const startedAt = Date.now();
+
+  for (let start = received; ; start += NATIVE_CHUNK_BYTES) {
+    if (knowTotal && start >= headerTotal) break;
     if (!knowTotal && (received > NATIVE_MAX_BYTES || Date.now() - startedAt > NATIVE_MAX_MS)) break;
-    const end = knowTotal ? Math.min(start + NATIVE_CHUNK_BYTES - 1, total - 1) : start + NATIVE_CHUNK_BYTES - 1;
+
+    const requestedEnd = knowTotal
+      ? Math.min(start + NATIVE_CHUNK_BYTES - 1, headerTotal - 1)
+      : start + NATIVE_CHUNK_BYTES - 1;
+    const expectedLen = requestedEnd - start + 1;
+
     let buf: ArrayBuffer;
     try {
-      const { buf: rbuf, status: st } = await nativeRangeChunk(url, start, end);
+      const { buf: rbuf, status: st } = await nativeRangeChunk(url, start, requestedEnd);
       if (st === 200) {
-        // mid-loop whole-file handoff — everything just arrived at once
+        // Mid-loop whole-file handoff — this response contains the rest.
         chunks.length = 0;
         chunks.push(rbuf);
         received = rbuf.byteLength;
@@ -356,34 +380,32 @@ async function nativeChunkedDownload(
       }
       buf = rbuf;
     } catch (e) {
-      if (!knowTotal && received > 0) break; // past the last chunk — done
+      if (!knowTotal && received > 0) break; // past the last chunk
       throw e;
     }
-    if (buf.byteLength === 0) break; // nothing here — done
-    chunks.push(buf);
-    received += buf.byteLength;
-    // progress: exact when the total is known; an honest estimate otherwise
-    setProgress(id, received, knowTotal ? total : Math.max(received * 2, received + NATIVE_CHUNK_BYTES));
-    if (knowTotal && received >= total) break;
-    if (!knowTotal && buf.byteLength < NATIVE_CHUNK_BYTES) break; // short chunk = last one
+
+    if (buf.byteLength === 0) break;
+
+    // CRITICAL FIX: Capacitor may return MORE than expectedLen.
+    // Cut it down to exactly the bytes we asked for, so the next
+    // request starts at the correct offset.
+    const slice = buf.byteLength > expectedLen ? buf.slice(0, expectedLen) : buf;
+    chunks.push(slice);
+    received += slice.byteLength;
+
+    setProgress(
+      id,
+      received,
+      knowTotal ? headerTotal : Math.max(received * 2, received + NATIVE_CHUNK_BYTES)
+    );
+
+    if (knowTotal && received >= headerTotal) break;
+    if (!knowTotal && slice.byteLength < expectedLen) break; // short chunk = last one
   }
+
   if (chunks.length === 0 || received === 0) throw new Error("no bytes");
   return { blob: new Blob(chunks, { type: mime }), mime };
 }
-
-/**
- * Download one song's audio and store it. Resolves true when the song is
- * saved (also when it ALREADY was). Never throws — callers toast the boolean.
- */
-export function downloadTrack(track: Track): Promise<boolean> {
-  if (!VIDEO_ID_RE.test(track.id)) return Promise.resolve(false);
-  const existing = inflight.get(track.id);
-  if (existing) return existing;
-  const p = doDownload(track).finally(() => inflight.delete(track.id));
-  inflight.set(track.id, p);
-  return p;
-}
-
 async function doDownload(track: Track): Promise<boolean> {
   if (metasById.has(track.id)) return true;
   if (typeof fetch === "undefined" || typeof indexedDB === "undefined") return false;
