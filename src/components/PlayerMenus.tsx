@@ -316,11 +316,12 @@ export function DownloadMenuItem({ track }: { track: Track }) {
     <DropdownMenuItem
       onClick={() => {
         void downloadTrack(track).then((ok) => {
-  toast({
-    title: ok ? "Downloaded — plays offline" : "Download failed — check connection and try again",
-    duration: 3000,
-  });
-});
+          toast({
+            title: ok ? "Downloaded — plays offline" : "Download failed — check connection and try again",
+            duration: 3000,
+          });
+        });
+      }}
       className="gap-2.5"
     >
       <Download className="h-4 w-4 text-muted-foreground" /> Download
@@ -365,11 +366,12 @@ function PlayerDownloadRow({ track, onClose }: { track: Track; onClose: () => vo
       onClick={() => {
         onClose();
         void downloadTrack(track).then((ok) => {
-  toast({
-    title: ok ? "Downloaded — plays offline" : "Download failed — check connection and try again",
-    duration: 3000,
-  });
-});
+          toast({
+            title: ok ? "Downloaded — plays offline" : "Download failed — check connection and try again",
+            duration: 3000,
+          });
+        });
+      }}
     />
   );
 }
